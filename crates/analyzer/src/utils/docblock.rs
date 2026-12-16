@@ -53,7 +53,7 @@ pub fn populate_docblock_variables<'ctx, A>(
 ) where
     A: Arena,
 {
-    populate_docblock_variables_excluding(context, block_context, artifacts, override_existing, None);
+    populate_docblock_variables_excluding(context, block_context, artifacts, override_existing, &[]);
 }
 
 /// Same as `populate_docblock_variables`, but allows excluding a specific variable.
@@ -65,7 +65,33 @@ pub fn populate_docblock_variables_excluding<'ctx, A>(
     block_context: &mut BlockContext<'ctx>,
     artifacts: &mut AnalysisArtifacts,
     override_existing: bool,
-    exclude_variable: Option<Word>,
+    excluded: &[Word],
+) where
+    A: Arena,
+{
+    populate_docblock_variables_with(context, block_context, artifacts, |variable_name| {
+        (!excluded.contains(&variable_name)).then_some(override_existing)
+    });
+}
+
+pub fn populate_docblock_variables_keeping<'ctx, A>(
+    context: &mut Context<'ctx, '_, A>,
+    block_context: &mut BlockContext<'ctx>,
+    artifacts: &mut AnalysisArtifacts,
+    kept: &[Word],
+) where
+    A: Arena,
+{
+    populate_docblock_variables_with(context, block_context, artifacts, |variable_name| {
+        Some(!kept.contains(&variable_name))
+    });
+}
+
+fn populate_docblock_variables_with<'ctx, A>(
+    context: &mut Context<'ctx, '_, A>,
+    block_context: &mut BlockContext<'ctx>,
+    artifacts: &mut AnalysisArtifacts,
+    override_existing: impl Fn(Word) -> Option<bool>,
 ) where
     A: Arena,
 {
@@ -101,10 +127,9 @@ pub fn populate_docblock_variables_excluding<'ctx, A>(
             continue;
         };
 
-        // Skip if this variable should be excluded (handled by assignment analyzer)
-        if exclude_variable.is_some_and(|excluded| variable_name == excluded) {
+        let Some(override_existing) = override_existing(variable_name) else {
             continue;
-        }
+        };
 
         insert_variable_from_docblock(
             context,
@@ -336,6 +361,9 @@ pub fn insert_variable_from_docblock<'ctx, A>(
         return;
     }
 
+    let mut variable_type = variable_type;
+    variable_type.set_from_docblock(true);
+
     if let Some(previous_type) = block_context.locals.remove(&variable_name) {
         let is_super = is_contained_by(
             context.codebase,
@@ -566,4 +594,23 @@ fn unions_could_share_object_runtime_instance(inferred_type: &TUnion, docblock_t
     }
 
     false
+}
+
+/// Moves an impossible or redundant check to its docblock code when only a docblock type makes it certain.
+pub fn docblock_variant(code: IssueCode, issue: Issue, from_docblock: bool) -> (IssueCode, Issue) {
+    if !from_docblock {
+        return (code, issue);
+    }
+
+    let code = match code {
+        IssueCode::ImpossibleCondition
+        | IssueCode::ImpossibleTypeComparison
+        | IssueCode::ImpossibleNullTypeComparison
+        | IssueCode::ImpossibleKeyCheck
+        | IssueCode::ImpossibleNonnullEntryCheck
+        | IssueCode::NoValue => IssueCode::DocblockTypeContradiction,
+        _ => IssueCode::RedundantConditionGivenDocblockType,
+    };
+
+    (code, issue.with_note("A docblock type makes this certain, and PHP does not check docblock types at runtime."))
 }

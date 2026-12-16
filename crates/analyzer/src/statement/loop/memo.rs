@@ -6,6 +6,7 @@ use mago_codex::ttype::atomic::TAtomic;
 use mago_codex::ttype::union::TUnion;
 use mago_reporting::IssueCollection;
 use mago_span::HasSpan;
+use mago_span::Span;
 use mago_syntax::cst::AnonymousClass;
 use mago_syntax::cst::Break;
 use mago_syntax::cst::Class;
@@ -168,15 +169,28 @@ where
     artifacts.loop_scope.is_some()
         && context.plugin_registry.allows_loop_convergence()
         && context.external_analysis_session.is_none()
-        && context.type_resolution_context.is_empty()
         && artifacts.static_local_types.is_none()
         && artifacts.pending_readonly_property_writes.is_empty()
         && artifacts.editor.is_none()
         && artifacts.variable_definedness_targets().is_none()
         && block_context.finally_scope.is_none()
+        && block_context.catch_scope.is_none()
         && block_context.if_body_context.is_none()
         && block_context.logical_and_true_context.is_none()
         && block_context.logical_or_false_context.is_none()
+}
+
+pub(super) fn get_loop_footprint(artifacts: &AnalysisArtifacts, span: Span) -> Option<Rc<WordSet>> {
+    artifacts.loop_memos.get(&(span.start.offset, span.end.offset))?.footprint.clone()?
+}
+
+pub(super) fn is_untouched(id: Word, footprint: &WordSet, block_context: &BlockContext<'_>) -> bool {
+    !block_context.scope.is_global()
+        && !is_kept(id, footprint, &block_context.locals)
+        && !block_context
+            .references_in_scope
+            .iter()
+            .any(|(reference, referenced)| *reference == id || *referenced == id)
 }
 
 fn is_kept(id: Word, footprint: &WordSet, locals: &WordMap<Rc<TUnion>>) -> bool {
@@ -203,6 +217,7 @@ fn project<'ctx>(block_context: &BlockContext<'ctx>, footprint: &WordSet) -> Blo
     projected.derived_local_sources.retain(|id, source| kept(id) || kept(source));
     projected.foreach_variables.retain(kept);
     projected.class_string_sources.retain(|id, source| kept(id) || kept(source));
+    projected.object_alias_sources.retain(|id, source| kept(id) || kept(source));
     projected.possibly_undefined_variable_ids.retain(kept);
     projected.referenced_counts.retain(|id, _| kept(id));
     projected.parent_conflicting_clause_variables.retain(kept);
@@ -220,6 +235,7 @@ struct Unkept {
     derived_local_sources: Vec<(Word, Word)>,
     foreach_variables: Vec<Word>,
     class_string_sources: Vec<(Word, Word)>,
+    object_alias_sources: Vec<(Word, Word)>,
     possibly_undefined_variable_ids: Vec<Word>,
     referenced_counts: Vec<(Word, u32)>,
     parent_conflicting_clause_variables: Vec<Word>,
@@ -259,6 +275,13 @@ impl Unkept {
             .map(|(id, source)| (*id, *source))
             .collect();
         class_string_sources.sort_unstable();
+        let mut object_alias_sources: Vec<(Word, Word)> = block_context
+            .object_alias_sources
+            .iter()
+            .filter(|(id, source)| unkept(id) && unkept(source))
+            .map(|(id, source)| (*id, *source))
+            .collect();
+        object_alias_sources.sort_unstable();
         let mut referenced_counts: Vec<(Word, u32)> = block_context
             .referenced_counts
             .iter()
@@ -277,6 +300,7 @@ impl Unkept {
             derived_local_sources,
             foreach_variables: set(&block_context.foreach_variables),
             class_string_sources,
+            object_alias_sources,
             possibly_undefined_variable_ids: set(&block_context.possibly_undefined_variable_ids),
             referenced_counts,
             parent_conflicting_clause_variables: set(&block_context.parent_conflicting_clause_variables),
@@ -298,6 +322,7 @@ impl Unkept {
             && self.derived_local_sources == other.derived_local_sources
             && self.foreach_variables == other.foreach_variables
             && self.class_string_sources == other.class_string_sources
+            && self.object_alias_sources == other.object_alias_sources
             && self.possibly_undefined_variable_ids == other.possibly_undefined_variable_ids
             && self.referenced_counts == other.referenced_counts
             && self.parent_conflicting_clause_variables == other.parent_conflicting_clause_variables
@@ -340,6 +365,9 @@ impl Unkept {
         for (id, _) in stored.class_string_sources {
             block_context.class_string_sources.remove(&id);
         }
+        for (id, _) in stored.object_alias_sources {
+            block_context.object_alias_sources.remove(&id);
+        }
         for id in stored.possibly_undefined_variable_ids {
             block_context.possibly_undefined_variable_ids.remove(&id);
         }
@@ -360,6 +388,7 @@ impl Unkept {
         block_context.derived_local_sources.extend(self.derived_local_sources);
         block_context.foreach_variables.extend(self.foreach_variables);
         block_context.class_string_sources.extend(self.class_string_sources);
+        block_context.object_alias_sources.extend(self.object_alias_sources);
         block_context.possibly_undefined_variable_ids.extend(self.possibly_undefined_variable_ids);
         block_context.referenced_counts.extend(self.referenced_counts);
         block_context.parent_conflicting_clause_variables.extend(self.parent_conflicting_clause_variables);

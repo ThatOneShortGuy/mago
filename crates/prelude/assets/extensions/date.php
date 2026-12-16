@@ -18,6 +18,7 @@ const DATE_ISO8601 = "Y-m-d\\TH:i:sO";
 /**
  * @var non-empty-string
  */
+#[Mago\AvailableSince(80200)]
 const DATE_ISO8601_EXPANDED = "X-m-d\\TH:i:sP";
 
 /**
@@ -147,8 +148,14 @@ function localtime(?int $timestamp = null, bool $associative = false): array {}
  */
 function getdate(?int $timestamp = null): array {}
 
+/**
+ * @return ($datetime is 'now' ? DateTime : DateTime|false)
+ */
 function date_create(string $datetime = 'now', ?DateTimeZone $timezone = null): DateTime|false {}
 
+/**
+ * @return ($datetime is 'now' ? DateTimeImmutable : DateTimeImmutable|false)
+ */
 function date_create_immutable(string $datetime = 'now', ?DateTimeZone $timezone = null): DateTimeImmutable|false {}
 
 function date_create_from_format(string $format, string $datetime, ?DateTimeZone $timezone = null): DateTime|false {}
@@ -305,6 +312,7 @@ interface DateTimeInterface
     public const string ISO8601 = DATE_ISO8601;
 
     /** @var non-empty-string */
+    #[Mago\AvailableSince(80200)]
     public const string ISO8601_EXPANDED = DATE_ISO8601_EXPANDED;
 
     /** @var non-empty-string */
@@ -347,20 +355,27 @@ interface DateTimeInterface
      */
     public function format(string $format): string;
 
-    public function getTimezone(): DateTimeZone;
+    /**
+     * @ignore-falsable-return
+     */
+    public function getTimezone(): DateTimeZone|false;
 
     public function getOffset(): int;
 
     public function getTimestamp(): int;
 
+    #[Mago\AvailableSince(80400)]
     public function getMicrosecond(): int;
 
     public function diff(DateTimeInterface $targetObject, bool $absolute = false): DateInterval;
 
+    #[Deprecated(since: '8.5', message: 'this method is obsolete, as serialization hooks are provided by __unserialize() and __serialize()')]
     public function __wakeup(): void;
 
+    #[Mago\AvailableSince(80200)]
     public function __serialize(): array;
 
+    #[Mago\AvailableSince(80200)]
     public function __unserialize(array $data): void;
 }
 
@@ -368,10 +383,13 @@ class DateTime implements DateTimeInterface
 {
     public function __construct(string $datetime = 'now', ?DateTimeZone $timezone = null) {}
 
+    #[Mago\AvailableSince(80200)]
     public function __serialize(): array {}
 
+    #[Mago\AvailableSince(80200)]
     public function __unserialize(array $data): void {}
 
+    #[Deprecated(since: '8.5', message: 'this method is obsolete, as serialization hooks are provided by __unserialize() and __serialize()')]
     public function __wakeup(): void {}
 
     public static function __set_state(array $array): DateTime {}
@@ -419,7 +437,10 @@ class DateTime implements DateTimeInterface
 
     public function sub(DateInterval $interval): DateTime {}
 
-    public function getTimezone(): DateTimeZone {}
+    /**
+     * @ignore-falsable-return
+     */
+    public function getTimezone(): DateTimeZone|false {}
 
     public function setTimezone(DateTimeZone $timezone): DateTime {}
 
@@ -448,10 +469,13 @@ class DateTimeImmutable implements DateTimeInterface
 {
     public function __construct(string $datetime = 'now', ?DateTimeZone $timezone = null) {}
 
+    #[Mago\AvailableSince(80200)]
     public function __serialize(): array {}
 
+    #[Mago\AvailableSince(80200)]
     public function __unserialize(array $data): void {}
 
+    #[Deprecated(since: '8.5', message: 'this method is obsolete, as serialization hooks are provided by __unserialize() and __serialize()')]
     public function __wakeup(): void {}
 
     public static function __set_state(array $array): DateTimeImmutable {}
@@ -492,9 +516,9 @@ class DateTimeImmutable implements DateTimeInterface
     /**
      * @psalm-mutation-free
      *
-     * @psalm-ignore-falsable-return
+     * @ignore-falsable-return
      */
-    public function getTimezone(): DateTimeZone {}
+    public function getTimezone(): DateTimeZone|false {}
 
     /**
      * @psalm-mutation-free
@@ -679,10 +703,13 @@ class DateTimeZone
         ?string $countryCode = null,
     ): array {}
 
+    #[Mago\AvailableSince(80200)]
     public function __serialize(): array {}
 
+    #[Mago\AvailableSince(80200)]
     public function __unserialize(array $data): void {}
 
+    #[Deprecated(since: '8.5', message: 'this method is obsolete, as serialization hooks are provided by __unserialize() and __serialize()')]
     public function __wakeup(): void {}
 
     public static function __set_state(array $array): DateTimeZone {}
@@ -690,15 +717,15 @@ class DateTimeZone
 
 class DateInterval
 {
-    public readonly int $y;
-    public readonly int $m;
-    public readonly int $d;
-    public readonly int $h;
-    public readonly int $i;
-    public readonly int $s;
-    public readonly float $f;
+    public int $y;
+    public int $m;
+    public int $d;
+    public int $h;
+    public int $i;
+    public int $s;
+    public float $f;
     /** @var int<0, 1> */
-    public readonly int $invert;
+    public int $invert;
     public readonly int|false $days;
     public readonly bool $from_string;
     public readonly string $date_string;
@@ -709,10 +736,13 @@ class DateInterval
 
     public function format(string $format): string {}
 
+    #[Mago\AvailableSince(80200)]
     public function __serialize(): array {}
 
+    #[Mago\AvailableSince(80200)]
     public function __unserialize(array $data): void {}
 
+    #[Deprecated(since: '8.5', message: 'this method is obsolete, as serialization hooks are provided by __unserialize() and __serialize()')]
     public function __wakeup(): void {}
 
     public static function __set_state(array $array): DateInterval {}
@@ -723,8 +753,9 @@ class DateInterval
  */
 class DatePeriod implements IteratorAggregate
 {
-    public const int EXCLUDE_START_DATE = UNKNOWN;
-    public const int INCLUDE_END_DATE = UNKNOWN;
+    public const int EXCLUDE_START_DATE = 1;
+    #[Mago\AvailableSince(80200)]
+    public const int INCLUDE_END_DATE = 2;
 
     /**
      * @readonly
@@ -759,8 +790,10 @@ class DatePeriod implements IteratorAggregate
     /**
      * @readonly
      */
+    #[Mago\AvailableSince(80200)]
     public bool $include_end_date;
 
+    #[Mago\AvailableSince(80300)]
     public static function createFromISO8601String(string $specification, int $options = 0): static {}
 
     /**
@@ -779,10 +812,13 @@ class DatePeriod implements IteratorAggregate
 
     public function getRecurrences(): ?int {}
 
+    #[Mago\AvailableSince(80200)]
     public function __serialize(): array {}
 
+    #[Mago\AvailableSince(80200)]
     public function __unserialize(array $data): void {}
 
+    #[Deprecated(since: '8.5', message: 'this method is obsolete, as serialization hooks are provided by __unserialize() and __serialize()')]
     public function __wakeup(): void {}
 
     public static function __set_state(array $array): DatePeriod {}
@@ -793,12 +829,16 @@ class DatePeriod implements IteratorAggregate
 #[Mago\AvailableSince(80300)]
 class DateError extends Error {}
 
+#[Mago\AvailableSince(80300)]
 class DateObjectError extends DateError {}
 
+#[Mago\AvailableSince(80300)]
 class DateRangeError extends DateError {}
 
+#[Mago\AvailableSince(80300)]
 class DateException extends Exception {}
 
+#[Mago\AvailableSince(80300)]
 class DateInvalidTimeZoneException extends DateException {}
 
 #[Mago\AvailableSince(80300)]
@@ -807,6 +847,8 @@ class DateInvalidOperationException extends DateException {}
 #[Mago\AvailableSince(80300)]
 class DateMalformedStringException extends DateException {}
 
+#[Mago\AvailableSince(80300)]
 class DateMalformedIntervalStringException extends DateException {}
 
+#[Mago\AvailableSince(80300)]
 class DateMalformedPeriodStringException extends DateException {}

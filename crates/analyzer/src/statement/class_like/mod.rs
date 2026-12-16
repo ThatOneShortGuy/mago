@@ -28,6 +28,7 @@ use mago_codex::ttype::combine_union_types;
 use mago_codex::ttype::combiner::CombinerOptions;
 use mago_codex::ttype::comparator::ComparisonResult;
 use mago_codex::ttype::comparator::union_comparator;
+use mago_codex::ttype::expander::StaticClassType;
 use mago_codex::ttype::expander::TypeExpansionOptions;
 use mago_codex::ttype::expander::expand_union;
 use mago_codex::ttype::get_array_parameters;
@@ -332,6 +333,7 @@ fn check_unused_template_parameters<'ctx, A>(
         if class_like_metadata
             .mixins
             .iter()
+            .chain(&class_like_metadata.yield_type)
             .chain(class_like_metadata.magic_properties.values().filter_map(|property| property.type_metadata.as_ref()))
             .any(|type_metadata| type_contains_template_param(&type_metadata.type_union, *template_name, class_name))
         {
@@ -1193,6 +1195,8 @@ where
     // Check trait constant overrides AFTER constants have been analyzed
     // so we can compare their inferred values
     check_class_like_constants(context, class_like_metadata, members);
+    check_ambiguous_inherited_constants(context, class_like_metadata, extends_ast, implements_ast, members);
+    constant::check_self_referencing_constants(context, class_like_metadata, members);
 
     if has_complete_hierarchy {
         crate::readonly::finalize_class_writes(context, artifacts, class_like_metadata);
@@ -1454,6 +1458,7 @@ fn check_class_like_implements<'ctx, 'arena, A>(
     let using_class_span = class_like_metadata.name_span.unwrap_or(class_like_metadata.span);
 
     let mut seen = HashSet::default();
+    let mut reported_required_parents = HashSet::default();
     for implemented_type in &implements.types {
         let implemented_type_str = context.resolved_names.get(&implemented_type);
         if !seen.insert(implemented_type_str.to_ascii_lowercase()) {
@@ -1530,6 +1535,36 @@ fn check_class_like_implements<'ctx, 'arena, A>(
                             .with_message(format!("The `@inheritors` annotation on this interface does not include `{using_name}`")))
                         .with_note("The `@inheritors` annotation on an interface restricts which types are allowed to implement it.")
                         .with_help(format!("To allow this, add `{using_name}` to the list in the `@inheritors` PHPDoc tag for `{implemented_name}`.")),
+                );
+            }
+
+            for requiring_metadata in std::iter::once(implemented_metadata).chain(
+                implemented_metadata
+                    .all_parent_interfaces
+                    .iter()
+                    .filter_map(|interface| context.codebase.get_class_like_by_name(*interface)),
+            ) {
+                let Some(required_class) = class_like_metadata.get_missing_required_extends(requiring_metadata) else {
+                    continue;
+                };
+
+                if !reported_required_parents.insert(*required_class) {
+                    continue;
+                }
+
+                let required_class = context
+                    .codebase
+                    .get_class_like_by_name(*required_class)
+                    .map_or(*required_class, |metadata| metadata.original_name);
+                let requiring_name = requiring_metadata.original_name;
+
+                context.collector.report_with_code(
+                    IssueCode::MissingRequiredParent,
+                    Issue::error(format!("{using_kind_capitalized} `{using_name}` must extend required class `{required_class}`"))
+                        .with_annotation(Annotation::primary(using_class_span).with_message(format!("...because the interface `{requiring_name}` requires it")))
+                        .with_annotation(Annotation::secondary(implemented_type.span()).with_message(format!("The requirement is introduced by implementing `{implemented_name}` here")))
+                        .with_note("When an interface uses `@require-extends`, every class implementing it must extend the specified class.")
+                        .with_help(format!("Add `extends {required_class}` to the `{using_name}` definition, or ensure it is a parent class.")),
                 );
             }
 
@@ -1802,7 +1837,7 @@ fn check_template_parameters<'ctx, A>(
             ))
             .with_annotation(Annotation::primary(class_name_span).with_message(format!("This {class_kind_str} defines {own_template_parameters_len} template parameters...")))
             .with_annotation(Annotation::secondary(parent_definition_span).with_message(format!("...but parent `{parent_name}` is marked `@consistent-templates` and expects {expected_parameters_count}.")))
-            .with_help("Ensure the number of template parameters on this {class_kind_str} matches its parent."),
+            .with_help(format!("Ensure the number of template parameters on this {class_kind_str} matches its parent.")),
         );
     }
 
@@ -1882,6 +1917,15 @@ fn check_template_parameters<'ctx, A>(
                 }
             }
 
+            check_extended_template_variance(
+                context,
+                class_like_metadata,
+                parent_metadata,
+                i,
+                &extended_type,
+                class_name_span,
+            );
+
             if parent_metadata.flags.has_consistent_templates() {
                 for extended_type_atomic in extended_type.types.as_ref() {
                     let extended_as_template = extended_type_atomic.get_generic_parameter_name();
@@ -1933,7 +1977,11 @@ fn check_template_parameters<'ctx, A>(
                 expand_union(
                     context.codebase,
                     &mut replaced_template_type,
-                    &TypeExpansionOptions { self_class: Some(class_like_metadata.original_name), ..Default::default() },
+                    &TypeExpansionOptions {
+                        self_class: Some(class_like_metadata.original_name),
+                        static_class_type: StaticClassType::Name(class_like_metadata.name),
+                        ..Default::default()
+                    },
                 );
 
                 if is_type_compatible(context.codebase, &extended_type, &replaced_template_type) {
@@ -2047,6 +2095,7 @@ fn check_template_variance_positions<'ctx, A>(
 
     let class_name = class_like_metadata.original_name;
     let own_entity = GenericParent::ClassLike(class_like_metadata.name);
+    let mut findings: Vec<(Word, Variance, Span)> = Vec::new();
 
     for method_name in &class_like_metadata.methods {
         let Some(method) =
@@ -2061,105 +2110,369 @@ fn check_template_variance_positions<'ctx, A>(
             continue;
         }
 
-        let positions = method
-            .parameters
-            .iter()
-            .filter_map(|parameter| Some((parameter.type_metadata.as_ref()?, parameter.span, true)))
-            .chain(method.return_type_metadata.as_ref().map(|return_type| (return_type, return_type.span, false)));
+        let method_entity = GenericParent::FunctionLike((class_like_metadata.name, *method_name));
+        let walker = TemplatePositionWalker {
+            codebase: context.codebase,
+            own_entity: &own_entity,
+            method_entity: Some(&method_entity),
+            covariant_templates: &covariant_templates,
+            contravariant_templates: &contravariant_templates,
+        };
 
-        for (type_metadata, span, is_input) in positions {
+        let mut positions: Vec<(&TypeMetadata, Variance)> = Vec::new();
+        for parameter in &method.parameters {
+            if let Some(type_metadata) = parameter.type_metadata.as_ref() {
+                let polarity =
+                    if parameter.flags.is_by_reference() { Variance::Invariant } else { Variance::Contravariant };
+                positions.push((type_metadata, polarity));
+            }
+
+            if let Some(out_type) = parameter.out_type.as_ref() {
+                positions.push((out_type, Variance::Covariant));
+            }
+        }
+
+        if let Some(return_type) = method.return_type_metadata.as_ref() {
+            positions.push((return_type, Variance::Covariant));
+        }
+
+        for (type_metadata, polarity) in positions {
             let mut misplaced = Vec::new();
-            collect_misplaced_templates(
-                context.codebase,
-                &type_metadata.type_union,
-                is_input,
-                &own_entity,
-                &covariant_templates,
-                &contravariant_templates,
-                &mut misplaced,
-            );
+            walker.walk(&type_metadata.type_union, TemplatePosition::new(polarity), 0, &mut misplaced);
+            findings.extend(misplaced.into_iter().map(|(name, polarity)| (name, polarity, type_metadata.span)));
+        }
 
-            for template_name in misplaced {
-                let (variance, tag, position) = if covariant_templates.contains(&template_name) {
-                    ("Covariant", "@template-covariant", "an input")
-                } else {
-                    ("Contravariant", "@template-contravariant", "an output")
-                };
-
-                context.collector.report_with_code(
-                    IssueCode::InvalidTemplateParameter,
-                    Issue::error(format!(
-                        "{variance} template parameter `{template_name}` cannot appear in {position} position."
-                    ))
-                    .with_annotation(
-                        Annotation::primary(span)
-                            .with_message(format!("`{template_name}` is declared with `{tag}` on `{class_name}`")),
-                    )
-                    .with_note("A method parameter is an input position and a return type an output position; a callable parameter inside either one flips it.")
-                    .with_help(format!(
-                        "Declare `{template_name}` as invariant (`@template`), or move it out of {position} position."
-                    )),
+        let assertion_span = method.name_span.unwrap_or(method.span);
+        for assertions in method
+            .assertions
+            .values()
+            .chain(method.if_true_assertions.values())
+            .chain(method.if_false_assertions.values())
+        {
+            for asserted_type in assertions.iter().filter_map(|assertion| assertion.get_type()) {
+                let mut misplaced = Vec::new();
+                walker.walk(
+                    &TUnion::from_atomic(asserted_type.clone()),
+                    TemplatePosition::new(Variance::Covariant),
+                    0,
+                    &mut misplaced,
                 );
+                findings.extend(misplaced.into_iter().map(|(name, polarity)| (name, polarity, assertion_span)));
             }
         }
     }
+
+    // Properties only constrain contravariant templates: covariant ones keep their former leniency.
+    if !contravariant_templates.is_empty() {
+        let walker = TemplatePositionWalker {
+            codebase: context.codebase,
+            own_entity: &own_entity,
+            method_entity: None,
+            covariant_templates: &[],
+            contravariant_templates: &contravariant_templates,
+        };
+
+        for property in class_like_metadata.properties.values() {
+            let Some(type_metadata) = property.type_metadata.as_ref().or(property.type_declaration_metadata.as_ref())
+            else {
+                continue;
+            };
+
+            let is_virtual = property.flags.is_virtual_property();
+            let has_hook = |name: &[u8]| property.hooks.keys().any(|hook| hook.as_bytes().eq_ignore_ascii_case(name));
+            let read_outside =
+                !matches!(property.read_visibility, Visibility::Private) && (!is_virtual || has_hook(b"get"));
+            let written_outside = !matches!(property.write_visibility, Visibility::Private)
+                && !property.flags.is_readonly()
+                && (!is_virtual || has_hook(b"set"));
+
+            let polarity = match (read_outside, written_outside) {
+                (true, true) => Variance::Invariant,
+                (true, false) => Variance::Covariant,
+                (false, true) => Variance::Contravariant,
+                (false, false) => continue,
+            };
+
+            let mut misplaced = Vec::new();
+            walker.walk(&type_metadata.type_union, TemplatePosition::new(polarity), 0, &mut misplaced);
+            let span = property.name_span.or(property.span).unwrap_or(type_metadata.span);
+            findings.extend(misplaced.into_iter().map(|(name, polarity)| (name, polarity, span)));
+        }
+    }
+
+    let mut reported = HashSet::default();
+    for (template_name, polarity, span) in findings {
+        if !reported.insert((template_name, span)) {
+            continue;
+        }
+
+        report_misplaced_template(context, class_name, &covariant_templates, template_name, polarity, span);
+    }
 }
 
-/// Collects the templates of the class that sit in a position their variance
-/// forbids: covariant ones in an input position, contravariant ones in an output
-/// position. A callable's parameters flip the position; arrays and iterables
-/// keep it. Generic objects are not entered: `compare(Option<T> $other)` in a
-/// covariant `Option<T>` is the accepted comparable pattern.
-fn collect_misplaced_templates(
-    codebase: &CodebaseMetadata,
-    union: &TUnion,
-    is_input: bool,
-    own_entity: &GenericParent,
-    covariant_templates: &[Word],
-    contravariant_templates: &[Word],
-    misplaced: &mut Vec<Word>,
-) {
-    let recurse = |union: &TUnion, is_input: bool, misplaced: &mut Vec<Word>| {
-        collect_misplaced_templates(
-            codebase,
-            union,
-            is_input,
-            own_entity,
-            covariant_templates,
-            contravariant_templates,
-            misplaced,
-        );
+/// A child's own variance-annotated template given to a parent's type parameter must keep its
+/// variance there: a contravariant one only in a contravariant parameter, a covariant one not in a
+/// contravariant parameter (the covariant one in an invariant parameter is reported on its own).
+fn check_extended_template_variance<A>(
+    context: &mut Context<'_, '_, A>,
+    class_like_metadata: &ClassLikeMetadata,
+    parent_metadata: &ClassLikeMetadata,
+    parent_index: usize,
+    extended_type: &TUnion,
+    span: Span,
+) where
+    A: Arena,
+{
+    use mago_codex::ttype::template::variance::Variance;
+
+    let mut covariant_templates: Vec<Word> = Vec::new();
+    let mut contravariant_templates: Vec<Word> = Vec::new();
+    for (index, (template_name, _)) in class_like_metadata.template_types.iter().enumerate() {
+        match class_like_metadata.template_variance.get(index) {
+            Some(Variance::Covariant) => covariant_templates.push(*template_name),
+            Some(Variance::Contravariant) => contravariant_templates.push(*template_name),
+            _ => {}
+        }
+    }
+
+    if covariant_templates.is_empty() && contravariant_templates.is_empty() {
+        return;
+    }
+
+    let parent_variance = parent_metadata.template_variance.get(parent_index).copied().unwrap_or(Variance::Invariant);
+    let position = match parent_variance {
+        Variance::Bivariant => return,
+        Variance::Invariant => TemplatePosition::new(Variance::Invariant).lenient(),
+        variance => TemplatePosition::new(variance),
     };
 
-    for atomic in union.types.as_ref() {
-        match atomic {
-            TAtomic::GenericParameter(generic) if &generic.defining_entity == own_entity => {
-                let forbidden = if is_input { covariant_templates } else { contravariant_templates };
-                if forbidden.contains(&generic.parameter_name) && !misplaced.contains(&generic.parameter_name) {
-                    misplaced.push(generic.parameter_name);
+    let own_entity = GenericParent::ClassLike(class_like_metadata.name);
+    let walker = TemplatePositionWalker {
+        codebase: context.codebase,
+        own_entity: &own_entity,
+        method_entity: None,
+        covariant_templates: &covariant_templates,
+        contravariant_templates: &contravariant_templates,
+    };
+
+    let mut misplaced = Vec::new();
+    walker.walk(extended_type, position, 0, &mut misplaced);
+
+    let class_name = class_like_metadata.original_name;
+    let parent_name = parent_metadata.original_name;
+    let parent_template = parent_metadata.template_types.get_index(parent_index).map(|(name, _)| *name);
+    for (template_name, polarity) in misplaced {
+        let (child_variance, child_tag) = if covariant_templates.contains(&template_name) {
+            ("covariant", "@template-covariant")
+        } else {
+            ("contravariant", "@template-contravariant")
+        };
+
+        let context_name = match polarity {
+            Variance::Covariant => "a covariant",
+            Variance::Contravariant => "a contravariant",
+            _ => "an invariant",
+        };
+
+        let mut issue = Issue::error(format!(
+            "Invalid template variance: the {child_variance} template `{template_name}` of `{class_name}` is used in {context_name} context."
+        ))
+        .with_annotation(Annotation::primary(span).with_message(format!("In the definition of `{class_name}`")))
+        .with_note(format!("`{template_name}` is declared with `{child_tag}`, but it reaches `{parent_name}` where a {child_variance} template cannot keep its variance."));
+
+        if let Some(parent_template) = parent_template {
+            issue = issue
+                .with_note(format!("`{parent_name}` declares its template `{parent_template}` as {parent_variance}."));
+        }
+
+        context.collector.report_with_code(
+            IssueCode::InvalidTemplateParameter,
+            issue.with_help(format!(
+                "Make `{template_name}` invariant (`@template`), or give `{parent_name}` a type argument of matching variance."
+            )),
+        );
+    }
+}
+
+fn report_misplaced_template<A>(
+    context: &mut Context<'_, '_, A>,
+    class_name: Word,
+    covariant_templates: &[Word],
+    template_name: Word,
+    polarity: mago_codex::ttype::template::variance::Variance,
+    span: Span,
+) where
+    A: Arena,
+{
+    use mago_codex::ttype::template::variance::Variance;
+
+    let (variance, tag) = if covariant_templates.contains(&template_name) {
+        ("Covariant", "@template-covariant")
+    } else {
+        ("Contravariant", "@template-contravariant")
+    };
+
+    let position = match polarity {
+        Variance::Covariant => "an output position",
+        Variance::Contravariant => "an input position",
+        _ => "a position that is both read and written",
+    };
+
+    context.collector.report_with_code(
+        IssueCode::InvalidTemplateParameter,
+        Issue::error(format!("{variance} template parameter `{template_name}` cannot appear in {position}."))
+            .with_annotation(
+                Annotation::primary(span)
+                    .with_message(format!("`{template_name}` is declared with `{tag}` on `{class_name}`")),
+            )
+            .with_note("A parameter is an input position and a return, a `@param-out`, an assertion or a property read from outside an output one; a by-reference parameter or a property written from outside is both.")
+            .with_note("A callable's parameters and a contravariant type argument flip the position; an invariant type argument makes it both.")
+            .with_help(format!("Declare `{template_name}` as invariant (`@template`), or move it out of {position}.")),
+    );
+}
+
+/// Where a type sits: `Covariant` is read (an output), `Contravariant` written (an input),
+/// `Invariant` both.
+#[derive(Clone, Copy)]
+struct TemplatePosition {
+    polarity: mago_codex::ttype::template::variance::Variance,
+    /// Covariant templates were never checked inside class-strings or through covariant and
+    /// invariant type arguments (`compare(Option<T> $other)` in a covariant `Option<T>` is the
+    /// accepted comparable pattern); only a contravariant type argument constrains them there.
+    lenient_covariant: bool,
+}
+
+impl TemplatePosition {
+    const fn new(polarity: mago_codex::ttype::template::variance::Variance) -> Self {
+        Self { polarity, lenient_covariant: false }
+    }
+
+    const fn with_polarity(self, polarity: mago_codex::ttype::template::variance::Variance) -> Self {
+        Self { polarity, ..self }
+    }
+
+    const fn lenient(self) -> Self {
+        Self { lenient_covariant: true, ..self }
+    }
+}
+
+struct TemplatePositionWalker<'walker> {
+    codebase: &'walker CodebaseMetadata,
+    own_entity: &'walker GenericParent,
+    method_entity: Option<&'walker GenericParent>,
+    covariant_templates: &'walker [Word],
+    contravariant_templates: &'walker [Word],
+}
+
+impl TemplatePositionWalker<'_> {
+    /// Collects the class's templates that sit where their variance forbids, with that position.
+    fn walk(
+        &self,
+        union: &TUnion,
+        position: TemplatePosition,
+        depth: usize,
+        misplaced: &mut Vec<(Word, mago_codex::ttype::template::variance::Variance)>,
+    ) {
+        use mago_codex::ttype::template::variance::Variance;
+
+        if depth > 16 {
+            return;
+        }
+
+        for atomic in union.types.as_ref() {
+            match atomic {
+                TAtomic::GenericParameter(generic) if &generic.defining_entity == self.own_entity => {
+                    self.check(generic.parameter_name, position, misplaced);
                 }
-            }
-            TAtomic::Array(array) => {
-                let (key, value) = get_array_parameters(array, codebase);
-                recurse(&key, is_input, misplaced);
-                recurse(&value, is_input, misplaced);
-            }
-            TAtomic::Iterable(iterable) => {
-                recurse(&iterable.key_type, is_input, misplaced);
-                recurse(&iterable.value_type, is_input, misplaced);
-            }
-            TAtomic::Callable(TCallable::Signature(signature)) => {
-                for parameter in signature.get_parameters() {
-                    if let Some(parameter_type) = parameter.get_type_signature() {
-                        recurse(parameter_type, !is_input, misplaced);
+                // A method template the caller picks at an input position must meet its bound
+                // there, so the bound takes that position.
+                TAtomic::GenericParameter(generic)
+                    if Some(&generic.defining_entity) == self.method_entity
+                        && matches!(position.polarity, Variance::Contravariant) =>
+                {
+                    self.walk(&generic.constraint, position, depth + 1, misplaced);
+                }
+                TAtomic::Scalar(TScalar::ClassLikeString(TClassLikeString::Generic {
+                    parameter_name,
+                    defining_entity,
+                    ..
+                })) if defining_entity == self.own_entity => {
+                    self.check(*parameter_name, position.lenient(), misplaced);
+                }
+                TAtomic::Scalar(TScalar::ClassLikeString(TClassLikeString::OfType { constraint, .. })) => {
+                    self.walk(
+                        &TUnion::from_atomic(constraint.as_ref().clone()),
+                        position.lenient(),
+                        depth + 1,
+                        misplaced,
+                    );
+                }
+                TAtomic::Array(array) => {
+                    let (key, value) = get_array_parameters(array, self.codebase);
+                    self.walk(&key, position, depth + 1, misplaced);
+                    self.walk(&value, position, depth + 1, misplaced);
+                }
+                TAtomic::Iterable(iterable) => {
+                    self.walk(&iterable.key_type, position, depth + 1, misplaced);
+                    self.walk(&iterable.value_type, position, depth + 1, misplaced);
+                }
+                TAtomic::Callable(TCallable::Signature(signature)) => {
+                    for parameter in signature.get_parameters() {
+                        if let Some(parameter_type) = parameter.get_type_signature() {
+                            let flipped = position.with_polarity(position.polarity.flip());
+                            self.walk(parameter_type, flipped, depth + 1, misplaced);
+                        }
+                    }
+
+                    if let Some(return_type) = signature.get_return_type() {
+                        self.walk(return_type, position, depth + 1, misplaced);
                     }
                 }
+                TAtomic::Object(TObject::Named(named)) => {
+                    let Some(type_parameters) = named.get_type_parameters() else {
+                        continue;
+                    };
 
-                if let Some(return_type) = signature.get_return_type() {
-                    recurse(return_type, is_input, misplaced);
+                    let metadata = self.codebase.get_class_like_by_name(named.name);
+                    for (index, type_parameter) in type_parameters.iter().enumerate() {
+                        let slot_variance = named
+                            .get_variance(index)
+                            .filter(|variance| !variance.is_invariant())
+                            .or_else(|| metadata.and_then(|metadata| metadata.template_variance.get(index).copied()))
+                            .unwrap_or(Variance::Invariant);
+
+                        let argument_position = match slot_variance {
+                            Variance::Bivariant => continue,
+                            Variance::Covariant => position.lenient(),
+                            Variance::Contravariant => position.with_polarity(position.polarity.flip()),
+                            Variance::Invariant => position.with_polarity(Variance::Invariant).lenient(),
+                        };
+
+                        self.walk(type_parameter, argument_position, depth + 1, misplaced);
+                    }
                 }
+                _ => {}
             }
-            _ => {}
+        }
+    }
+
+    fn check(
+        &self,
+        template_name: Word,
+        position: TemplatePosition,
+        misplaced: &mut Vec<(Word, mago_codex::ttype::template::variance::Variance)>,
+    ) {
+        use mago_codex::ttype::template::variance::Variance;
+
+        let is_misplaced = if self.covariant_templates.contains(&template_name) {
+            !position.lenient_covariant && !matches!(position.polarity, Variance::Covariant)
+        } else {
+            self.contravariant_templates.contains(&template_name)
+                && !matches!(position.polarity, Variance::Contravariant)
+        };
+
+        if is_misplaced && !misplaced.iter().any(|(name, _)| *name == template_name) {
+            misplaced.push((template_name, position.polarity));
         }
     }
 }
@@ -2306,10 +2619,23 @@ fn check_abstract_method_signatures<'ctx, A>(
                 continue;
             }
 
+            if let Some(parent_name) = class_like_metadata.direct_parent_class
+                && context.codebase.is_instance_of(parent_name.as_bytes(), declaring_class_name_str)
+                && context.codebase.get_class_like_by_name(parent_name).is_some_and(|parent| {
+                    parent.declaring_method_ids.get(method_name_atom) == Some(declaring_method_id)
+                })
+            {
+                continue;
+            }
+
             let Some(overridden_method) = context.codebase.get_declaring_method_by_id(parent_declaring_method_id)
             else {
                 continue;
             };
+
+            if !overridden_method.is_available_in_version(context.settings.version) {
+                continue;
+            }
 
             let Some(overridden_class) = context.codebase.get_class_like_by_name(declaring_class_name) else {
                 continue;
@@ -3560,7 +3886,24 @@ fn check_class_like_properties<'ctx, A>(
             let declaring_class_name = class_like_metadata.original_name;
             let parent_class_name = parent_metadata.original_name;
 
-            if parent_property.flags.is_final() {
+            let is_implicitly_final =
+                !parent_property.flags.is_final() && parent_property.write_visibility.is_private();
+
+            if parent_property.flags.is_final() || is_implicitly_final {
+                let (parent_message, note, modifier) = if is_implicitly_final {
+                    (
+                        format!("Property `{parent_class_name}::{property_name}` is declared with `private(set)`"),
+                        "A `private(set)` property is implicitly final and cannot be overridden in child classes.",
+                        "the `private(set)` modifier",
+                    )
+                } else {
+                    (
+                        format!("Property `{parent_class_name}::{property_name}` is declared as final"),
+                        "Final properties cannot be overridden in child classes.",
+                        "the final modifier",
+                    )
+                };
+
                 context.collector.report_with_code(
                     IssueCode::OverrideFinalProperty,
                     Issue::error(format!(
@@ -3570,13 +3913,10 @@ fn check_class_like_properties<'ctx, A>(
                         Annotation::primary(property_span)
                             .with_message("Attempting to override final property here"),
                     )
-                    .with_annotation(
-                        Annotation::secondary(parent_property_span)
-                            .with_message(format!("Property `{parent_class_name}::{property_name}` is declared as final")),
-                    )
-                    .with_note("Final properties cannot be overridden in child classes.")
+                    .with_annotation(Annotation::secondary(parent_property_span).with_message(parent_message))
+                    .with_note(note)
                     .with_help(format!(
-                        "Remove the property `{property_name}` from `{declaring_class_name}`, or remove the final modifier from the parent property.",
+                        "Remove the property `{property_name}` from `{declaring_class_name}`, or remove {modifier} from the parent property.",
                     )),
                 );
             }
@@ -3923,6 +4263,76 @@ fn check_class_like_properties<'ctx, A>(
     }
 }
 
+fn check_ambiguous_inherited_constants<'ctx, 'arena, A>(
+    context: &mut Context<'ctx, 'arena, A>,
+    class_like_metadata: &'ctx ClassLikeMetadata,
+    extends_ast: Option<&Extends<'arena>>,
+    implements_ast: Option<&Implements<'arena>>,
+    members: &[ClassLikeMember<'arena>],
+) where
+    A: Arena,
+{
+    let codebase = context.codebase;
+    let interface_names = if class_like_metadata.kind.is_interface() {
+        extends_ast.map(|e| &e.types)
+    } else {
+        implements_ast.map(|i| &i.types)
+    };
+    let parent = class_like_metadata.direct_parent_class.and_then(|name| codebase.get_class_like_by_name(name));
+    let interfaces = interface_names
+        .into_iter()
+        .flatten()
+        .filter_map(|name| codebase.get_class_like(context.resolved_names.get(name)))
+        .filter(|metadata| metadata.kind.is_interface());
+
+    let declared: Vec<Word> = members
+        .iter()
+        .filter_map(|member| if let ClassLikeMember::Constant(constant) = member { Some(constant) } else { None })
+        .flat_map(|constant| constant.items.iter().map(|item| word(item.name.value)))
+        .collect();
+
+    let mut inherited: HashMap<Word, (&ClassLikeMetadata, Span)> = HashMap::default();
+    let mut conflicts: Vec<(Word, &ClassLikeMetadata, Span, &ClassLikeMetadata, Span)> = Vec::new();
+    for source in parent.into_iter().chain(interfaces) {
+        for (name, constant) in &source.constants {
+            if constant.visibility == Visibility::Private
+                || declared.contains(name)
+                || class_like_metadata.trait_constant_ids.contains_key(name)
+                || class_like_metadata.enum_cases.contains_key(name)
+            {
+                continue;
+            }
+
+            let (first_source, first_span) = *inherited.entry(*name).or_insert((source, constant.span));
+            if first_span != constant.span && !conflicts.iter().any(|(conflict, ..)| conflict == name) {
+                conflicts.push((*name, first_source, first_span, source, constant.span));
+            }
+        }
+    }
+
+    let kind = class_like_metadata.kind.as_str();
+    let kind = format!("{}{}", kind[..1].to_ascii_uppercase(), &kind[1..]);
+    let class_name = class_like_metadata.original_name;
+    for (name, first_source, first_span, second_source, second_span) in conflicts {
+        let first = first_source.original_name;
+        let second = second_source.original_name;
+
+        context.collector.report_with_code(
+            IssueCode::AmbiguousConstantInheritance,
+            Issue::error(format!(
+                "{kind} `{class_name}` inherits two different constants named `{name}`, through `{first}` and `{second}`."
+            ))
+            .with_annotation(
+                Annotation::primary(class_like_metadata.name_span.unwrap_or(class_like_metadata.span))
+                    .with_message("PHP stops with a fatal error when it loads this class-like"),
+            )
+            .with_annotation(Annotation::secondary(first_span).with_message(format!("Inherited through `{first}`")))
+            .with_annotation(Annotation::secondary(second_span).with_message(format!("Inherited through `{second}`")))
+            .with_help(format!("Declare `{name}` in `{class_name}` to override both, or stop inheriting one of them.")),
+        );
+    }
+}
+
 fn check_class_like_constants<'ctx, 'arena, A>(
     context: &mut Context<'ctx, 'arena, A>,
     class_like_metadata: &'ctx ClassLikeMetadata,
@@ -4079,9 +4489,20 @@ fn check_class_like_constants<'ctx, 'arena, A>(
                     );
                 }
 
-                let (Some(child_type), Some(parent_type)) =
-                    (&child_constant.type_declaration, &parent_constant.type_declaration)
-                else {
+                let Some(parent_type) = &parent_constant.type_declaration else {
+                    continue;
+                };
+
+                let Some(child_type) = &child_constant.type_declaration else {
+                    report_untyped_constant_override(
+                        context,
+                        class_like_metadata.original_name,
+                        constant_name,
+                        item.name.span(),
+                        parent_metadata.original_name,
+                        parent_type,
+                    );
+
                     continue;
                 };
 
@@ -4125,6 +4546,13 @@ fn check_class_like_constants<'ctx, 'arena, A>(
                 continue;
             };
 
+            let codebase = context.codebase;
+            let has_final_constant = |fqcn: &Word| {
+                codebase.get_class_like_by_name(*fqcn).is_some_and(|metadata| {
+                    metadata.constants.get(&constant_name).is_some_and(|constant| constant.flags.is_final())
+                })
+            };
+
             for interface_fqcn in &class_like_metadata.all_parent_interfaces {
                 let Some(interface_metadata) = context.codebase.get_class_like_by_name(*interface_fqcn) else {
                     continue;
@@ -4133,6 +4561,34 @@ fn check_class_like_constants<'ctx, 'arena, A>(
                 let Some(interface_constant) = interface_metadata.constants.get(&constant_name) else {
                     continue;
                 };
+
+                if interface_constant.flags.is_final()
+                    && !class_like_metadata.kind.is_trait()
+                    && !interface_metadata.all_parent_interfaces.iter().any(has_final_constant)
+                    && !class_like_metadata.all_parent_classes.iter().any(has_final_constant)
+                {
+                    let child_span = item.name.span();
+                    let interface_span = interface_constant.span;
+                    let class_name = class_like_metadata.original_name;
+                    let interface_name = interface_metadata.original_name;
+
+                    context.collector.report_with_code(
+                        IssueCode::OverrideFinalConstant,
+                        Issue::error(format!(
+                            "Constant `{class_name}::{constant_name}` cannot override final constant `{interface_name}::{constant_name}`."
+                        ))
+                        .with_annotation(
+                            Annotation::primary(child_span)
+                                .with_message("This constant attempts to override a final constant"),
+                        )
+                        .with_annotation(
+                            Annotation::secondary(interface_span)
+                                .with_message(format!("The constant is declared as final in interface `{interface_name}` here")),
+                        )
+                        .with_note("PHP 8.1+ allows interface constants to be marked as final to prevent overriding in implementing classes and extending interfaces.")
+                        .with_help(format!("Remove this constant declaration from `{class_name}` or remove the final modifier from the interface constant.")),
+                    );
+                }
 
                 if child_constant.visibility != Visibility::Public {
                     let child_span = item.name.span();
@@ -4156,6 +4612,19 @@ fn check_class_like_constants<'ctx, 'arena, A>(
                         )
                         .with_note("All interface constants are implicitly public and implementing classes must maintain public visibility.")
                         .with_help(format!("Change the visibility of `{constant_name}` to `public`.")),
+                    );
+                }
+
+                if child_constant.type_declaration.is_none()
+                    && let Some(interface_type) = &interface_constant.type_declaration
+                {
+                    report_untyped_constant_override(
+                        context,
+                        class_like_metadata.original_name,
+                        constant_name,
+                        item.name.span(),
+                        interface_metadata.original_name,
+                        interface_type,
                     );
                 }
 
@@ -4406,6 +4875,34 @@ fn returns_static(method: &FunctionLikeMetadata) -> bool {
             .iter()
             .any(|atomic| matches!(atomic, TAtomic::Object(TObject::Named(named_object)) if named_object.is_static))
     })
+}
+
+fn report_untyped_constant_override<A>(
+    context: &mut Context<'_, '_, A>,
+    class_name: Word,
+    constant_name: Word,
+    constant_span: Span,
+    parent_name: Word,
+    parent_type: &TypeMetadata,
+) where
+    A: Arena,
+{
+    let parent_type_id = parent_type.type_union.get_id();
+
+    context.collector.report_with_code(
+        IssueCode::IncompatibleConstantType,
+        Issue::error(format!(
+            "Constant `{class_name}::{constant_name}` must declare a type compatible with `{parent_type_id}`."
+        ))
+        .with_annotation(Annotation::primary(constant_span).with_message("This constant has no type declaration"))
+        .with_annotation(
+            Annotation::secondary(parent_type.span).with_message(format!(
+                "`{parent_name}::{constant_name}` is declared with type `{parent_type_id}` here"
+            )),
+        )
+        .with_note("PHP refuses to compile an untyped constant that overrides a typed one.")
+        .with_help(format!("Declare `{constant_name}` with the type `{parent_type_id}` or a narrower one.")),
+    );
 }
 
 #[cfg(test)]

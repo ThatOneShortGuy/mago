@@ -19,6 +19,24 @@ mod framework;
 /// 2. Read the content from the file `cases/my_test.php`.
 /// 3. Create and run a `TestCase` with that content and the specified settings.
 macro_rules! test_case {
+    ($test_name:ident, $settings:expr, expected_issue_counts = [$(($code:literal, $count:literal)),+ $(,)?]) => {
+        #[test]
+        fn $test_name() {
+            let content = include_bytes!(concat!("cases/", stringify!($test_name), ".php"));
+            let test = $crate::framework::TestCase::new(stringify!($test_name), content).settings($settings);
+            $(let test = test.expect_issue_code_count($code, $count);)+
+            test.run();
+        }
+    };
+    ($test_name:ident, expected_issue_counts = [$(($code:literal, $count:literal)),+ $(,)?]) => {
+        #[test]
+        fn $test_name() {
+            let content = include_bytes!(concat!("cases/", stringify!($test_name), ".php"));
+            let test = $crate::framework::TestCase::new(stringify!($test_name), content);
+            $(let test = test.expect_issue_code_count($code, $count);)+
+            test.run();
+        }
+    };
     ($test_name:ident, references = [$(($class:literal, $member:literal, $count:literal)),+ $(,)?]) => {
         #[test]
         fn $test_name() {
@@ -35,6 +53,14 @@ macro_rules! test_case {
             let test = $crate::framework::TestCase::new(stringify!($test_name), content);
             $(let test = test.expect_property_reads($class, $property, $count);)+
             test.run();
+        }
+    };
+    ($test_name:ident, vendored) => {
+        #[test]
+        fn $test_name() {
+            let content = include_bytes!(concat!("cases/", stringify!($test_name), ".php"));
+            let vendored = include_bytes!(concat!("cases/vendored/", stringify!($test_name), ".php"));
+            $crate::framework::TestCase::new(stringify!($test_name), content).vendored(vendored).run();
         }
     };
     ($test_name:ident, $settings:expr) => {
@@ -59,7 +85,7 @@ test_case!(issue_2441);
 test_case!(issue_2686);
 test_case!(issue_2686_mixed_parents);
 test_case!(issue_2616);
-test_case!(issue_2616_positions);
+test_case!(issue_2616_positions, expected_issue_counts = [("too-wide-throw-type", 1)]);
 test_case!(issue_2616_bounds);
 test_case!(bare_generator_docblock);
 test_case!(generic_docblock_native_return);
@@ -80,6 +106,36 @@ test_case!(attribute_target_constant);
 test_case!(attribute_target_constant_php84, {
     let mut settings = default_test_settings();
     settings.version = mago_php_version::PHPVersion::PHP84;
+    settings
+});
+test_case!(sqlite3_stmt_explain_php84, {
+    let mut settings = default_test_settings();
+    settings.version = mago_php_version::PHPVersion::PHP84;
+    settings
+});
+test_case!(reflection_constant_php83, {
+    let mut settings = default_test_settings();
+    settings.version = mago_php_version::PHPVersion::PHP83;
+    settings
+});
+test_case!(reflection_constant_php84, {
+    let mut settings = default_test_settings();
+    settings.version = mago_php_version::PHPVersion::PHP84;
+    settings
+});
+test_case!(reflection_constant_php85, {
+    let mut settings = default_test_settings();
+    settings.version = mago_php_version::PHPVersion::PHP85;
+    settings
+});
+test_case!(reflection_constant_php86, {
+    let mut settings = default_test_settings();
+    settings.version = mago_php_version::PHPVersion::PHP86;
+    settings
+});
+test_case!(unavailable_constant_guard_falls_back_to_global, {
+    let mut settings = default_test_settings();
+    settings.version = mago_php_version::PHPVersion::PHP85;
     settings
 });
 test_case!(unavailable_symbols, {
@@ -327,44 +383,68 @@ test_case!(docblock_return_basic);
 test_case!(docblock_throws_exception);
 test_case!(docblock_throws_unhandled);
 test_case!(issue_2544_backed_enum_from_throws);
-test_case!(issue_2503_dead_catch, {
-    let mut settings = default_test_settings();
-    settings.check_dead_catch = true;
-    settings
-});
+test_case!(
+    issue_2503_dead_catch,
+    {
+        let mut settings = default_test_settings();
+        settings.check_dead_catch = true;
+        settings
+    },
+    expected_issue_counts = [("too-wide-throw-type", 1)]
+);
 test_case!(issue_2503_check_throws_disabled, {
     let mut settings = default_test_settings();
     settings.check_throws = false;
     settings
 });
-test_case!(throw_covariance_invalid, {
-    let mut settings = crate::framework::default_test_settings();
-    settings.check_throws = false;
-    settings.check_throw_type_covariance = true;
-    settings
-});
-test_case!(throw_covariance_valid, {
-    let mut settings = crate::framework::default_test_settings();
-    settings.check_throw_type_covariance = true;
-    settings
-});
-test_case!(throw_covariance_inherited_context, {
-    let mut settings = crate::framework::default_test_settings();
-    settings.check_throw_type_covariance = true;
-    settings
-});
-test_case!(throw_covariance_inherited_parent, {
-    let mut settings = crate::framework::default_test_settings();
-    settings.check_throw_type_covariance = true;
-    settings
-});
-test_case!(throw_covariance_disabled, {
-    let mut settings = crate::framework::default_test_settings();
-    settings.check_throw_type_covariance = mago_analyzer::settings::Settings::default().check_throw_type_covariance;
-    assert!(settings.check_throws);
-    assert!(!settings.check_throw_type_covariance);
-    settings
-});
+test_case!(
+    throw_covariance_invalid,
+    {
+        let mut settings = crate::framework::default_test_settings();
+        settings.check_throws = false;
+        settings.check_throw_type_covariance = true;
+        settings
+    },
+    expected_issue_counts = [("too-wide-throw-type", 5)]
+);
+test_case!(
+    throw_covariance_valid,
+    {
+        let mut settings = crate::framework::default_test_settings();
+        settings.check_throw_type_covariance = true;
+        settings
+    },
+    expected_issue_counts = [("too-wide-throw-type", 6)]
+);
+test_case!(
+    throw_covariance_inherited_context,
+    {
+        let mut settings = crate::framework::default_test_settings();
+        settings.check_throw_type_covariance = true;
+        settings
+    },
+    expected_issue_counts = [("too-wide-throw-type", 2)]
+);
+test_case!(
+    throw_covariance_inherited_parent,
+    {
+        let mut settings = crate::framework::default_test_settings();
+        settings.check_throw_type_covariance = true;
+        settings
+    },
+    expected_issue_counts = [("too-wide-throw-type", 3)]
+);
+test_case!(
+    throw_covariance_disabled,
+    {
+        let mut settings = crate::framework::default_test_settings();
+        settings.check_throw_type_covariance = mago_analyzer::settings::Settings::default().check_throw_type_covariance;
+        assert!(settings.check_throws);
+        assert!(!settings.check_throw_type_covariance);
+        settings
+    },
+    expected_issue_counts = [("too-wide-throw-type", 1)]
+);
 test_case!(docblock_param_out);
 test_case!(docblock_assert_method);
 test_case!(docblock_assert_if_true);
@@ -740,6 +820,9 @@ test_case!(match_expression);
 test_case!(match_arm_reaching);
 test_case!(missing_constructor);
 test_case!(missing_property_type, crate::framework::check_missing_type_hints_settings());
+test_case!(missing_type_hint_without_native_equivalent, crate::framework::check_missing_type_hints_settings());
+test_case!(isset_offset_on_object_narrows_to_array_access);
+test_case!(docblock_type_contradiction);
 test_case!(property_initialization);
 test_case!(docblock_declared_members_undefined_types);
 test_case!(parent_constructor_init);
@@ -855,6 +938,9 @@ test_case!(array_keys_with_filter_may_be_empty);
 test_case!(array_callable_on_generic_object);
 test_case!(list_negative_key_write);
 test_case!(list_breaking_key_write);
+test_case!(closure_does_not_import_offsets_of_uncaptured_variables);
+test_case!(array_element_fact_survives_object_call);
+test_case!(self_assignment_keeps_offset_facts);
 test_case!(non_empty_list_compared_with_empty_array);
 test_case!(unsealed_shape_optional_key_after_isset);
 test_case!(array_push_unshift_add_int_keys);
@@ -972,6 +1058,7 @@ test_case!(type_alias_complex_types);
 test_case!(type_alias_phpstan);
 test_case!(type_alias_syntax);
 test_case!(type_alias_in_class_method_parameters);
+test_case!(type_alias_cycle, expected_issue_counts = [("possibly-invalid-argument", 1)]);
 test_case!(change_private_parent_prop);
 test_case!(class_in_alias);
 test_case!(index_access);
@@ -1166,7 +1253,7 @@ test_case!(or_never);
 test_case!(abstract_method_inheritance);
 test_case!(variadic_array_type);
 test_case!(parse_str);
-test_case!(assertion_after_side_effect);
+test_case!(assertion_after_side_effect, expected_issue_counts = [("too-wide-throw-type", 1)]);
 test_case!(undefined_string_key_in_union);
 test_case!(possibly_undefined_string_key_in_union, {
     let mut s = crate::framework::default_test_settings();
@@ -1194,6 +1281,7 @@ test_case!(psl_array_filter_nullable);
 test_case!(psl_isset_optional_key);
 test_case!(psl_analysis_false_positives);
 test_case!(wildcard_type);
+test_case!(class_constant_contains_wildcard, expected_issue_counts = [("invalid-return-statement", 1)]);
 test_case!(psl_regressions);
 test_case!(docblock_parameter_narrowing);
 test_case!(new_and_template_type_utilities);
@@ -1557,6 +1645,7 @@ test_case!(stringable_names);
 test_case!(strings_ucfirst_with_int);
 test_case!(strings_ucwords_with_array);
 test_case!(strings_base64_decode);
+test_case!(getimagesize_optional_bits_and_channels);
 test_case!(strings_bin2hex_with_array);
 test_case!(strings_str_replace_with_int_search);
 test_case!(strings_preg_match_with_int_pattern);
@@ -1853,6 +1942,7 @@ test_case!(property_hook_generic_write_tracking);
 test_case!(property_hook_symmetric_write_tracking);
 test_case!(property_hook_backing_store_write);
 test_case!(classes_asymmetric_visibility_private_set);
+test_case!(classes_private_set_implicitly_final);
 test_case!(classes_asymmetric_visibility_violation);
 test_case!(classes_asymmetric_protected_set);
 test_case!(classes_class_const_self_ref);
@@ -2097,6 +2187,10 @@ test_case!(flow_match_unhandled_thrown);
 test_case!(flow_match_unreachable_arm);
 test_case!(flow_match_with_default);
 test_case!(flow_match_with_throw_arm);
+test_case!(
+    flow_match_with_throw_arm_default,
+    mago_analyzer::settings::Settings { check_throws: false, find_overly_wide_throw_types: true, ..Default::default() }
+);
 test_case!(flow_method_call_invalidates);
 test_case!(flow_method_on_possibly_null);
 test_case!(flow_method_return_narrow);
@@ -2191,6 +2285,11 @@ test_case!(inheritance_extends_final_class);
 test_case!(inheritance_extends_nonexistent_class);
 test_case!(inheritance_extends_simple_class);
 test_case!(inheritance_final_constant_override);
+test_case!(inheritance_interface_final_constant_override);
+test_case!(
+    inheritance_interface_final_constant_override_once,
+    expected_issue_counts = [("override-final-constant", 5)]
+);
 test_case!(inheritance_final_method_override_bad);
 test_case!(inheritance_iface_with_two_iface_signatures_conflict);
 test_case!(inheritance_implements_basic);
@@ -3073,6 +3172,92 @@ test_case!(issue_2611);
 test_case!(issue_2612);
 test_case!(issue_2612_intersections);
 test_case!(issue_2619);
+test_case!(throw_context_in_terminating_branches);
+#[test]
+fn throw_context_in_terminating_branches_without_unhandled_check() {
+    let mut settings = default_test_settings();
+    settings.check_throws = false;
+    crate::framework::TestCase::new(
+        "throw_context_in_terminating_branches_without_unhandled_check",
+        include_bytes!("cases/throw_context_in_terminating_branches.php"),
+    )
+    .settings(settings)
+    .run();
+}
+
+test_case!(too_wide_throws, expected_issue_counts = [("too-wide-throw-type", 8), ("unhandled-thrown-type", 1)]);
+test_case!(array_map_callback_empty, crate::framework::default_test_settings());
+#[test]
+fn array_map_callback_empty_option_off() {
+    let content = include_bytes!("cases/array_map_callback_empty.php");
+    crate::framework::TestCase::new(stringify!(array_map_callback_empty_option_off), content)
+        .settings(mago_analyzer::settings::Settings { check_throws: true, ..Default::default() })
+        .expect_issue_code_count("unhandled-thrown-type", 2)
+        .run();
+}
+test_case!(
+    overly_wide_throw_types_disabled,
+    mago_analyzer::settings::Settings { check_throws: true, ..Default::default() }
+);
+test_case!(
+    overly_wide_throw_types_enabled_without_unhandled_check,
+    mago_analyzer::settings::Settings { find_overly_wide_throw_types: true, ..Default::default() },
+    expected_issue_counts = [("too-wide-throw-type", 1)]
+);
+test_case!(
+    too_wide_terminal_match_throw,
+    mago_analyzer::settings::Settings { find_overly_wide_throw_types: true, ..Default::default() },
+    expected_issue_counts = [("too-wide-throw-type", 2)]
+);
+test_case!(
+    issue_2520_iterator_throws_opt_in,
+    mago_analyzer::settings::Settings { check_throws: false, find_overly_wide_throw_types: true, ..Default::default() },
+    expected_issue_counts = [("too-wide-throw-type", 2)]
+);
+test_case!(
+    iterator_foreach_aggregate_throws_opt_in,
+    mago_analyzer::settings::Settings { check_throws: false, find_overly_wide_throw_types: true, ..Default::default() },
+    expected_issue_counts = [("too-wide-throw-type", 2)]
+);
+#[test]
+fn too_wide_terminal_match_throw_disabled() {
+    let content = include_bytes!("cases/too_wide_terminal_match_throw.php");
+    crate::framework::TestCase::new(stringify!(too_wide_terminal_match_throw_disabled), content)
+        .settings(mago_analyzer::settings::Settings::default())
+        .run();
+}
+test_case!(generic_throw_template_bound_chain);
+test_case!(generic_method_throw_dead_catch, {
+    let mut settings = default_test_settings();
+    settings.check_dead_catch = true;
+    settings
+});
+test_case!(generic_throw_unused_detection, expected_issue_counts = [("too-wide-throw-type", 1)]);
+test_case!(generic_iterator_aggregate_union_bindings);
+test_case!(generic_throwing_iterator_foreach);
+test_case!(
+    recursive_generic_throw_resolution,
+    expected_issue_counts = [("too-wide-throw-type", 2), ("unhandled-thrown-type", 2)]
+);
+test_case!(unresolved_recursive_generic_throw);
+test_case!(
+    too_wide_generic_throw,
+    expected_issue_counts = [("too-wide-throw-type", 6), ("unhandled-thrown-type", 2), ("avoid-catching-error", 2)]
+);
+test_case!(
+    check_throws_disabled,
+    {
+        let mut settings = default_test_settings();
+        settings.check_throws = false;
+        settings
+    },
+    expected_issue_counts = [("too-wide-throw-type", 1)]
+);
+test_case!(check_throws_unchecked, {
+    let mut settings = default_test_settings();
+    settings.unchecked_exceptions.insert(mago_word::word("RuntimeException"));
+    settings
+});
 test_case!(simplexml_truthiness);
 test_case!(closure_capture_by_reference_array);
 test_case!(nullable_receiver_method_call);
@@ -3083,6 +3268,116 @@ test_case!(parameter_null_default_php90, crate::framework::php_90_settings());
 test_case!(multilevel_inheritance_unbound_template_bound);
 test_case!(partial_union_method_call);
 test_case!(iterator_foreach_value_type);
+test_case!(inherited_too_wide_throw_type);
+test_case!(too_wide_closure_argument, expected_issue_counts = [("too-wide-throw-type", 2)]);
+test_case!(array_write_with_scalar_key_stores_php_key_type);
+test_case!(file_test_functions_assert_non_empty_string);
+test_case!(switch_case_unset_is_possibly_undefined);
+test_case!(property_hook_function_and_method_constants_are_non_empty);
+test_case!(and_left_assignment_narrows_existing_variable);
+test_case!(closure_class_constant_is_closure);
+test_case!(write_only_reference_parameters_of_proc_open_and_scanf);
+test_case!(stream_meta_data_keys_may_be_missing);
+test_case!(pathinfo_of_non_empty_path_has_dirname);
+test_case!(reflection_is_instance_false_keeps_type);
+test_case!(list_offset_isset_defines_lower_offsets);
+test_case!(isset_offset_on_scalar_keeps_string);
+test_case!(get_debug_type_comparison_narrows);
+test_case!(ternary_and_match_arm_keep_condition_clauses);
+test_case!(callback_accepting_wider_type_fits_template);
+test_case!(psalm_reserved_docblock_types_are_known);
+test_case!(properties_of_empty_and_untyped_classes);
+test_case!(namespaced_function_named_like_builtin_has_no_builtin_assertions);
+test_case!(trait_this_instanceof_user_class_is_not_redundant);
+test_case!(reference_to_required_union_key_is_not_null);
+test_case!(loop_condition_nullsafe_coalesce_false_narrows);
+test_case!(nullsafe_chain_short_circuits_static_access);
+test_case!(foreach_over_template_reads_whole_bound);
+test_case!(method_call_forgets_offset_keyed_by_receiver_property);
+test_case!(intersection_throws_is_caught_as_a_whole);
+test_case!(array_key_exists_string_key_on_int_keyed_array);
+test_case!(unpacked_string_keys_into_no_named_arguments);
+test_case!(phpstan_sealed_tag_limits_inheritors);
+test_case!(deprecated_enum_case_is_reported);
+test_case!(loop_growing_float_is_widened);
+test_case!(switch_without_default_narrows_after_exiting_cases);
+test_case!(negated_instanceof_static_keeps_open_class);
+test_case!(unset_property_forgets_memoized_method_result);
+test_case!(new_without_constructor_keeps_template_bound);
+test_case!(array_access_write_pins_open_type_arguments);
+test_case!(conditional_on_closure_is_decided_for_non_closures);
+test_case!(possibly_false_array_index_is_reported);
+test_case!(loose_equality_with_zero_or_empty_string_keeps_null);
+test_case!(negated_type_check_on_template_and_numeric);
+test_case!(template_compared_to_literal_keeps_template);
+test_case!(conflicting_interface_docblocks_are_not_inherited);
+test_case!(order_comparison_else_branch_narrows);
+test_case!(template_compared_to_enum_case_keeps_template);
+test_case!(loop_isset_value_keeps_its_loop_origin);
+test_case!(offset_write_creates_undefined_variable);
+test_case!(closure_reference_capture_defines_variable_for_later_arguments);
+test_case!(extract_defines_unknown_variables);
+test_case!(docblock_return_with_void_may_end_without_return);
+test_case!(unreachable_else_does_not_fall_through);
+test_case!(false_return_is_allowed_by_bool);
+test_case!(fully_qualified_define_declares_constant);
+test_case!(increment_counts_as_assignment);
+test_case!(html_tag_after_docblock_type_is_text);
+test_case!(resource_bundle_offset_read);
+test_case!(dom_child_nodes_are_nodes);
+test_case!(simple_xml_iteration_yields_elements);
+test_case!(string_and_key_functions_accept_php_arrays);
+test_case!(namespaced_platform_constant_keeps_platform_type);
+test_case!(falsy_value_widens_truthy_mixed);
+test_case!(elseif_defines_variable_when_if_exits);
+test_case!(empty_count_keeps_countable_objects);
+test_case!(branch_assignment_drops_outer_clauses);
+test_case!(identical_empty_array_narrows_to_empty_array);
+test_case!(echo_and_print_accept_stringable_values);
+test_case!(integer_string_and_overlapping_array_keys);
+test_case!(isset_offset_of_mixed_value_in_loop);
+test_case!(parent_class_and_interface_document_differently);
+test_case!(inherited_docblock_is_not_checked_against_child_native_type);
+test_case!(destructure_callable_array);
+test_case!(offset_write_defines_possibly_undefined_variable);
+test_case!(wordpress_hash_notation_docblocks);
+test_case!(spreading_empty_array_passes_no_arguments);
+test_case!(redis_cluster_is_known);
+test_case!(literal_class_string_instantiation_is_safe);
+test_case!(type_checks_narrow_mixed_part_of_union);
+test_case!(readonly_properties_initialized_in_unserialize);
+test_case!(date_interval_fields_are_writable);
+test_case!(array_literal_next_key_follows_largest_key);
+test_case!(database_fetch_functions_return_lists);
+test_case!(core_stub_signatures_match_php);
+test_case!(class_string_of_object);
+test_case!(assert_applies_method_assertions_on_this);
+test_case!(inaccessible_property_goes_through_magic_methods);
+test_case!(generator_function_without_return_type);
+test_case!(decimal_int_string_types);
+test_case!(inherited_trait_method_signature_reported_once);
+test_case!(isset_string_offset_keeps_string);
+test_case!(parent_in_trait);
+test_case!(template_default_keeps_this_generic);
+test_case!(assertion_narrows_generic_to_descendant);
+test_case!(empty_mixed_array_key_keeps_falsy_values);
+test_case!(runtime_stub_signatures_match_php);
+test_case!(url_path_and_argon2_provider_types);
+test_case!(assigned_array_key_replaces_condition_narrowing);
+test_case!(switch_true_fallthrough_case_sees_earlier_cases);
+test_case!(inline_tag_after_object_type);
+test_case!(switch_on_stringable_matches_string_cases);
+test_case!(unset_key_check_keeps_non_array_parent);
+test_case!(iterable_with_object_keys_is_traversable);
+test_case!(continue_in_inner_loop_keeps_property_non_null);
+test_case!(foreach_continue_keeps_iteration_types);
+test_case!(object_vars_resolve_class_constant_property_types);
+test_case!(array_access_object_accepts_null_offset);
+test_case!(datetime_get_timezone_may_return_false);
+test_case!(closure_iterable_param_takes_callable_type);
+test_case!(conditional_return_narrows_template_in_branch);
+test_case!(partly_missing_class_constant_keeps_found_types);
+test_case!(pcntl_wait_status_is_int);
 test_case!(possibly_undefined_switch_finally);
 test_case!(inline_var_tag_undefined_variable);
 test_case!(phpdoc_native_type_merge);
@@ -3480,6 +3775,7 @@ test_case!(instanceof_self_static_and_this);
 test_case!(array_column_index_key_types);
 test_case!(array_item_passed_by_reference_is_a_write);
 test_case!(build_dependent_version_constants);
+test_case!(parameter_docblock_var);
 test_case!(non_empty_check_on_template_and_iterable);
 test_case!(constant_cast_of_unknown_value);
 test_case!(array_map_with_several_arrays_is_a_list);
@@ -3487,7 +3783,7 @@ test_case!(if_branch_offset_write_forgets_narrowing);
 test_case!(closure_keeps_readonly_property_narrowing);
 test_case!(repeated_condition_is_paradoxical);
 test_case!(nullsafe_call_arguments_are_conditional);
-test_case!(template_used_in_other_tags);
+test_case!(template_used_in_other_tags, expected_issue_counts = [("too-wide-throw-type", 1)]);
 test_case!(docblock_quoted_literal_and_key_escapes);
 test_case!(conditional_is_never_takes_else);
 test_case!(magic_property_uses_get_and_set_types);
@@ -3615,7 +3911,7 @@ test_case!(exception_code_follows_code_property);
 test_case!(class_string_ignores_type_arguments);
 test_case!(is_array_keeps_iterable_key_type);
 test_case!(property_access_on_never_stays_never);
-test_case!(mongodb_driver_types);
+test_case!(mongodb_driver_types, expected_issue_counts = [("too-wide-throw-type", 1)]);
 test_case!(core_stub_callbacks_and_stat);
 test_case!(override_resolves_parent_in_declaring_class);
 test_case!(object_cast_types_every_operand_part);
@@ -3663,7 +3959,773 @@ test_case!(issue_2735);
 test_case!(issue_2734);
 test_case!(issue_2742);
 test_case!(issue_2749);
+test_case!(issue_2752);
+test_case!(issue_2780);
 test_case!(simple_xml_element_child_properties);
+test_case!(explode_negative_limit_may_be_empty);
+test_case!(spl_array_sort_methods_return_true);
+test_case!(curl_share_init_persistent_signature);
+test_case!(native_return_type_disjoint_from_parent_docblock);
+test_case!(property_hook_bodies_are_checked);
+test_case!(parent_property_hook_call);
+test_case!(int_cast_keeps_int_range);
+test_case!(strlen_equality_narrows_non_empty_string);
+test_case!(ldap_free_result_returns_true);
+test_case!(by_reference_out_type_survives_call);
+test_case!(closure_implicit_null_return);
+test_case!(array_key_exists_narrows_the_array);
+test_case!(reference_to_property_is_a_write);
+test_case!(loop_variable_keeps_normal_exit_type_with_break);
+test_case!(always_entered_loop_with_continue_keeps_variables);
+test_case!(always_entered_loop_that_returns_needs_no_return);
+test_case!(stored_condition_survives_base_narrowing);
+test_case!(numeric_string_array_key_may_be_int);
+test_case!(unpacking_into_fixed_parameters_is_checked);
+test_case!(prefix_increment_in_condition_narrows);
+test_case!(short_circuit_assignment_is_possibly_undefined);
+test_case!(static_iterable_parameter_resolves_to_receiver);
+test_case!(static_template_argument_resolves_to_subclass);
+test_case!(unsealed_shape_unknown_key_uses_fallback);
+test_case!(loop_counter_literals_are_widened);
+test_case!(global_import_of_unset_variable_is_nullable);
+test_case!(reference_to_typed_property_is_constrained);
+test_case!(stored_type_flag_survives_loop_array_writes);
+test_case!(excluded_offset_value_is_not_rechecked);
+test_case!(array_merge_with_mixed_argument);
+test_case!(reference_to_property_of_mixed_reports_once);
+test_case!(nested_loops_over_mixed_values);
+test_case!(template_intersection_of_class_and_method_templates);
+test_case!(nested_loops_in_template_function);
+test_case!(loop_with_truthy_literal_condition_exits_only_by_break);
+test_case!(many_literal_strings_keep_non_empty);
+test_case!(array_product_return_types);
+test_case!(
+    new_of_internal_classes_that_cannot_be_constructed,
+    expected_issue_counts = [("invalid-method-access", 11), ("extend-final-class", 1)]
+);
+test_case!(namespaced_constant_shadows_builtin_in_class_constant);
+test_case!(isset_string_offset_narrows_to_non_empty);
+test_case!(
+    ignored_falsable_return_does_not_excuse_only_false,
+    expected_issue_counts = [("invalid-return-statement", 3)]
+);
+test_case!(array_entries_keep_ignored_false_and_null);
+test_case!(is_countable_keeps_callable_and_iterable_parts);
+test_case!(array_write_initializes_property);
+test_case!(int_arithmetic_overflow_and_signs);
+test_case!(pow_and_case_change_of_literals);
+test_case!(
+    class_string_of_template_keeps_only_object_bounds,
+    expected_issue_counts = [("invalid-param-tag", 1), ("unused-template-parameter", 1)]
+);
+test_case!(static_call_on_this_applies_this_assertions);
+test_case!(two_generic_interfaces_with_same_resolved_signature_document_method);
+test_case!(template_bounded_by_mixed_template_can_be_bool);
+test_case!(
+    loose_comparison_of_string_literals,
+    expected_issue_counts = [("redundant-comparison", 2), ("impossible-condition", 2)]
+);
+test_case!(ambiguous_constant_inheritance, expected_issue_counts = [("ambiguous-constant-inheritance", 8)]);
+test_case!(
+    self_referencing_constants,
+    expected_issue_counts = [("self-referencing-constant", 12), ("unresolvable-class-constant", 1)]
+);
+test_case!(
+    finally_partial_assignment_keeps_post_try_state,
+    expected_issue_counts = [("possibly-undefined-variable", 3)]
+);
+test_case!(
+    destructuring_condition_rules_out_null_source,
+    expected_issue_counts = [("possibly-null-destructuring-source", 6), ("possibly-null-operand", 1)]
+);
+test_case!(
+    foreach_by_reference_over_property_writes_back,
+    expected_issue_counts = [("invalid-property-assignment-value", 2)]
+);
+test_case!(
+    for_leading_condition_assignment_is_possibly_undefined,
+    expected_issue_counts = [("possibly-undefined-variable", 2)]
+);
+test_case!(
+    inherited_property_resolves_composed_parent_template,
+    expected_issue_counts = [("invalid-property-assignment-value", 2)]
+);
+test_case!(generic_invokable_binds_class_templates, expected_issue_counts = [("invalid-argument", 1)]);
+test_case!(
+    static_in_assertion_is_late_static_for_open_receivers,
+    expected_issue_counts = [("redundant-type-comparison", 1)]
+);
+test_case!(url_encoding_keeps_non_empty, expected_issue_counts = [("possibly-invalid-argument", 1)]);
+test_case!(offset_set_accepts_null_key, expected_issue_counts = [("invalid-argument", 1)]);
+test_case!(string_literal_identical_to_class_string);
+test_case!(instanceof_parent_keeps_negated_type);
+test_case!(class_string_of_closure, expected_issue_counts = [("invalid-argument", 1)]);
+test_case!(yield_from_without_send_type_sends_null, expected_issue_counts = [("yield-from-invalid-send-type", 2)]);
+test_case!(
+    array_is_list_of_string_keyed_array_can_be_empty,
+    expected_issue_counts = [("docblock-type-contradiction", 2), ("redundant-condition-given-docblock-type", 1)]
+);
+test_case!(
+    count_narrows_sealed_list,
+    expected_issue_counts =
+        [("never-return", 1), ("redundant-condition-given-docblock-type", 3), ("docblock-type-contradiction", 1)]
+);
+test_case!(isset_offset_of_ignore_nullable_array_may_be_null);
+test_case!(server_paths_may_be_empty_in_cli);
+test_case!(php_debug_and_zts_are_bool_since_php84, expected_issue_counts = [("redundant-comparison", 1)]);
+test_case!(ds_hashable_exists);
+test_case!(get_debug_type_is_non_falsy);
+test_case!(pgsql_libpq_version_is_non_empty);
+test_case!(weak_map_offset_methods_take_named_arguments);
+test_case!(memcached_exception_uses_exception_constructor);
+test_case!(php85_runtime_and_socket_constants);
+test_case!(array_callable_of_class_string, expected_issue_counts = [("less-specific-nested-argument-type", 1)]);
+test_case!(foreach_over_never_values_is_dead);
+test_case!(shape_key_escapes_follow_quote_style);
+test_case!(narrowing_an_object_keeps_its_properties, expected_issue_counts = [("possible-method-access-on-null", 1)]);
+test_case!(
+    break_before_assignment_in_entered_loop_is_possibly_undefined,
+    expected_issue_counts = [("possibly-undefined-variable", 1)]
+);
+test_case!(
+    continue_assignment_reaches_the_end_of_a_loop_that_may_not_run,
+    expected_issue_counts = [("possibly-undefined-variable", 1)]
+);
+test_case!(
+    ini_get_of_core_setting_is_string,
+    expected_issue_counts = [("falsable-return-statement", 1), ("invalid-return-statement", 1)]
+);
+test_case!(str_replace_keeps_subject_keys);
+test_case!(do_while_condition_on_unchanged_variable);
+test_case!(loose_comparison_with_empty_array, expected_issue_counts = [("redundant-condition-given-docblock-type", 2)]);
+test_case!(static_in_an_intersection_resolves_to_the_receiver);
+test_case!(list_assertion_on_non_empty_int_keyed_array);
+test_case!(isset_offset_of_scalar_is_false);
+test_case!(
+    nullsafe_call_under_coalesce_on_possibly_undefined_variable,
+    expected_issue_counts = [("possibly-undefined-variable", 1)]
+);
+test_case!(int_literal_division_is_a_float_literal);
+test_case!(pow_of_float_literals_is_a_literal);
+test_case!(negating_php_int_min_is_a_float);
+test_case!(float_cast_of_numeric_string_reads_exponent, expected_issue_counts = [("invalid-type-cast", 1)]);
+test_case!(get_object_vars_reads_visible_properties, expected_issue_counts = [("unused-property", 1)]);
+test_case!(match_over_a_large_enum_listing_every_case);
+test_case!(match_without_default_never_falls_through);
+test_case!(
+    int_does_not_stand_in_for_float_in_overrides,
+    expected_issue_counts = [("incompatible-parameter-type", 1), ("incompatible-return-type", 1)]
+);
+test_case!(template_bound_names_a_later_template);
+test_case!(only_enums_implement_enum_interfaces, expected_issue_counts = [("impossible-condition", 1)]);
+test_case!(isset_with_literal_union_key_reads_those_keys, expected_issue_counts = [("invalid-return-statement", 1)]);
+test_case!(enum_with_invoke_is_callable);
+test_case!(
+    nullsafe_chain_arguments_see_a_non_null_receiver,
+    expected_issue_counts =
+        [("possibly-null-property-access", 1), ("possibly-null-argument", 1), ("possible-method-access-on-null", 1)]
+);
+test_case!(clone_of_this_is_static_not_this, expected_issue_counts = [("less-specific-return-statement", 1)]);
+test_case!(
+    always_true_offset_condition_drops_the_other_path,
+    expected_issue_counts = [("redundant-condition-given-docblock-type", 2)]
+);
+test_case!(foreach_target_is_reassigned_every_pass, expected_issue_counts = [("possibly-invalid-argument", 1)]);
+test_case!(reflection_lazy_ghost_and_attributes_are_typed);
+test_case!(php_int_min_divided_by_minus_one_is_a_float);
+test_case!(constant_arithmetic_on_ints_is_an_int);
+test_case!(cyclic_class_hierarchy_does_not_hang, expected_issue_counts = [("invalid-extend", 2)]);
+test_case!(intersection_with_a_scalar_hint_does_not_crash);
+test_case!(array_pointer_functions_keep_the_array_type);
+test_case!(falsy_mixed_narrowed_by_a_type_check);
+test_case!(coalesce_right_side_that_throws_keeps_no_writes);
+test_case!(static_property_does_not_satisfy_an_object_shape, expected_issue_counts = [("invalid-argument", 1)]);
+test_case!(iterable_or_generator_closure_parameter_infers_templates);
+test_case!(negative_offsets_of_a_literal_string, expected_issue_counts = [("invalid-array-index", 1)]);
+test_case!(unpacked_array_keeps_its_string_keys);
+test_case!(clone_gives_an_object, expected_issue_counts = [("possibly-invalid-clone", 2), ("mixed-clone", 1)]);
+test_case!(method_exists_on_mixed_keeps_class_names);
+test_case!(method_tag_parameter_with_null_default_is_nullable);
+test_case!(int_cast_of_an_int_template_keeps_it);
+test_case!(new_of_an_unbounded_class_string_template);
+test_case!(namespaced_constant_initializer_reads_a_global_constant);
+test_case!(count_drops_sealed_shapes_of_another_size);
+test_case!(override_does_not_inherit_assertions_inferred_from_the_parent_body);
+test_case!(template_inside_an_object_shape_is_bound);
+test_case!(for_update_on_the_converged_pass_reports_nothing, expected_issue_counts = [("invalid-argument", 1)]);
+test_case!(
+    conditional_return_of_a_non_null_mixed_against_null,
+    expected_issue_counts = [("possible-method-access-on-null", 1)]
+);
+test_case!(
+    constant_initializer_settles_coalesce_and_elvis,
+    expected_issue_counts = [("redundant-null-coalesce", 2), ("impossible-condition", 1), ("redundant-condition", 1)]
+);
+test_case!(coalesce_false_on_an_offset_keeps_the_key_optional);
+test_case!(
+    offset_write_drops_scalars_that_throw,
+    expected_issue_counts = [("possibly-invalid-array-access", 1), ("possibly-false-array-access", 1)]
+);
+test_case!(count_of_coalesce_to_empty_array_narrows_the_left_side);
+test_case!(
+    array_push_of_possibly_empty_unpacked_values_may_add_nothing,
+    expected_issue_counts = [("redundant-comparison", 1)]
+);
+test_case!(empty_of_a_nullsafe_property_narrows_its_root);
+test_case!(
+    nullsafe_chain_offset_keeps_the_short_circuit_null,
+    expected_issue_counts = [("possible-method-access-on-null", 1)]
+);
+test_case!(property_annotation_narrows_a_templated_parent_property);
+test_case!(call_does_not_bind_a_template_of_the_calling_class);
+test_case!(string_without_letters_keeps_the_other_side_casing);
+test_case!(docblock_string_literal_decodes_hex_octal_and_unicode_escapes);
+test_case!(class_constant_keeps_every_branch_of_its_value);
+test_case!(bool_is_not_always_non_empty_mixed);
+test_case!(
+    static_of_a_class_with_fewer_templates_keeps_the_receiver_arguments,
+    expected_issue_counts = [("unused-template-parameter", 2)]
+);
+test_case!(integer_literal_above_the_int_range_is_its_float_value);
+test_case!(
+    closure_with_a_float_return_type_converts_an_int,
+    expected_issue_counts = [("redundant-type-comparison", 1), ("redundant-condition", 1)]
+);
+test_case!(catch_sees_variables_assigned_before_a_throw, expected_issue_counts = [("possibly-undefined-variable", 1)]);
+test_case!(isset_offset_on_mixed_keeps_array_access_objects);
+test_case!(static_return_keeps_method_templates_resolved_to_their_bounds);
+test_case!(trait_required_by_its_user_class_is_populated_first);
+test_case!(
+    output_argument_on_the_right_of_a_logical_operator_is_possibly_defined,
+    expected_issue_counts = [("reference-to-undefined-variable", 3), ("possibly-undefined-variable", 3)]
+);
+test_case!(cached_property_read_still_evaluates_its_receiver);
+test_case!(array_literal_key_that_may_repeat_an_earlier_key_overwrites_it);
+test_case!(nullsafe_call_arguments_see_a_non_null_offset_receiver);
+test_case!(
+    isset_of_a_non_numeric_string_offset_on_a_string_is_false,
+    expected_issue_counts = [("redundant-null-coalesce", 1)]
+);
+test_case!(conditional_offset_write_keeps_the_previous_value);
+test_case!(union_receiver_call_evaluates_its_arguments_once);
+test_case!(reference_destructuring_is_a_valid_target);
+test_case!(
+    issue_2838,
+    expected_issue_counts = [("redundant-docblock-type", 3), ("redundant-comparison", 1), ("impossible-condition", 1)]
+);
+test_case!(issue_2803);
+test_case!(issue_2807, expected_issue_counts = [("invalid-return-statement", 1)]);
+test_case!(issue_2808, expected_issue_counts = [("falsable-return-statement", 2), ("invalid-return-statement", 2)]);
+test_case!(issue_2831, expected_issue_counts = [("non-documented-method", 1), ("non-existent-method", 1)]);
+test_case!(issue_2719);
+test_case!(issue_2799);
+test_case!(issue_2767, expected_issue_counts = [("invalid-return-statement", 2), ("unhandled-thrown-type", 3)]);
+test_case!(issue_2802, expected_issue_counts = [("invalid-argument", 1), ("less-specific-nested-return-statement", 1)]);
+test_case!(issue_2856, expected_issue_counts = [("invalid-return-statement", 1)]);
+test_case!(
+    issue_2798,
+    {
+        let mut settings = crate::framework::default_test_settings();
+        settings.strict_array_index_existence = true;
+        settings
+    },
+    expected_issue_counts = [("possibly-undefined-string-array-index", 2)]
+);
+test_case!(issue_2395, expected_issue_counts = [("possible-method-access-on-null", 1)]);
+test_case!(issue_2903);
+test_case!(issue_2924);
+test_case!(reference_to_this_in_array_keeps_this);
+test_case!(issue_2911);
+test_case!(issue_2935);
+test_case!(issue_2940);
+test_case!(issue_2944);
+test_case!(issue_2865_property_hook_throws);
+test_case!(property_hook_inherits_throws);
+test_case!(property_hook_throws_class_template);
+test_case!(
+    property_hook_too_wide_throws,
+    mago_analyzer::settings::Settings { find_overly_wide_throw_types: true, ..Default::default() },
+    expected_issue_counts = [("too-wide-throw-type", 1)]
+);
+test_case!(intersection_with_unknown_parent);
+test_case!(issue_2952);
+test_case!(issue_2953, {
+    let mut settings = crate::framework::default_test_settings();
+    settings.strict_array_index_existence = true;
+    settings
+});
+test_case!(inherited_one_way_assertion_resolves_templates);
+test_case!(class_constant_array_key);
+test_case!(empty_check_keeps_set_array_key);
+test_case!(string_key_write_breaks_list);
+test_case!(isset_on_missing_shape_key);
+test_case!(assertion_narrows_generic_type_arguments);
+test_case!(assertion_on_generic_objects_checks_type_argument_overlap);
+test_case!(assertion_on_ancestor_intersects_descendant);
+test_case!(static_assertion_on_receiver_resolves_against_receiver);
+test_case!(int_range_bounds_at_php_int_min);
+test_case!(get_class_of_enum_is_its_class_string);
+test_case!(undocumented_override_inherits_param_out);
+test_case!(yield_in_a_condition_or_header_makes_a_generator);
+test_case!(yield_from_a_generator_with_a_void_send_type);
+test_case!(deprecated_property_used_by_its_own_hooks, expected_issue_counts = [("deprecated-property", 1)]);
+test_case!(
+    std_class_from_array_cast_takes_any_property_value,
+    expected_issue_counts = [("invalid-property-assignment-value", 1)]
+);
+test_case!(append_to_a_list_that_may_be_empty);
+test_case!(is_resource_on_an_unbounded_template);
+test_case!(abs_of_php_int_min_may_be_a_float);
+test_case!(untyped_constant_overriding_a_typed_one, expected_issue_counts = [("incompatible-constant-type", 2)]);
+test_case!(increment_after_an_assignment_in_the_same_loop_pass);
+test_case!(offset_of_an_iterable_reads_its_array_part, expected_issue_counts = [("invalid-array-access", 3)]);
+test_case!(unpacked_arguments_skip_return_type_providers);
+test_case!(shape_rest_with_one_argument_is_the_value_type, expected_issue_counts = [("possibly-invalid-argument", 1)]);
+test_case!(switch_case_entered_directly_and_by_fall_through);
+test_case!(
+    switch_case_entered_directly_after_a_fall_through_assignment,
+    expected_issue_counts =
+        [("duplicate-switch-case", 1), ("never-matching-switch-case", 1), ("possibly-undefined-variable", 1)]
+);
+test_case!(is_scalar_keeps_callable_strings);
+test_case!(loose_inequality_with_a_numeric_string);
+test_case!(match_arm_repeating_an_earlier_string);
+test_case!(nullsafe_coalesce_compared_with_null);
+test_case!(isset_with_an_unnamed_key_sets_the_array);
+test_case!(loop_inside_try_defines_its_variables);
+test_case!(write_to_an_optional_object_shape_property);
+test_case!(instanceof_a_generic_subclass_with_a_bounded_template);
+test_case!(final_method_returning_self_over_native_static);
+test_case!(static_call_through_a_template_object);
+test_case!(loose_comparison_of_a_bool_with_a_boolean_constant);
+test_case!(template_bounded_by_static_extended_by_a_final_class);
+test_case!(untyped_by_reference_closure_parameter_is_unconstrained);
+test_case!(identity_of_possibly_empty_arrays);
+test_case!(try_clauses_after_a_catch_that_continues);
+test_case!(override_inherits_a_conditional_return_without_parent_native);
+test_case!(assertions_of_a_call_with_several_targets);
+test_case!(special_function_assertions_with_named_arguments);
+test_case!(identity_narrows_both_operands);
+test_case!(void_call_compared_with_null);
+test_case!(and_chain_forgets_members_a_middle_call_writes);
+test_case!(nullsafe_call_reassigning_its_receiver_in_an_argument);
+test_case!(not_is_scalar_on_a_callable);
+test_case!(long_logical_chains);
+test_case!(by_reference_capture_widening);
+test_case!(by_reference_variadic_writes_every_argument);
+test_case!(var_docblock_before_foreach_on_an_outer_variable);
+test_case!(never_matching_label_inside_a_case_group);
+test_case!(isset_still_reads_receivers_and_member_names);
+test_case!(sealed_list_unpacked_into_a_variadic_callee);
+test_case!(templates_inferred_from_unpacked_sealed_list);
+test_case!(is_object_on_a_callable_has_invoke);
+test_case!(std_class_shape_after_a_call_that_may_write_it);
+test_case!(inherited_constructor_uses_the_extends_binding);
+test_case!(override_redeclaring_a_method_template);
+test_case!(template_inside_a_later_intersection_member);
+test_case!(intersection_compares_its_generic_head);
+test_case!(projected_template_reads_its_bound);
+test_case!(static_constant_reference_in_a_docblock);
+test_case!(conditional_return_on_late_static);
+test_case!(write_under_a_template_key_with_a_literal_bound);
+test_case!(callable_array_with_several_method_names);
+test_case!(array_map_null_zips_every_array_kind);
+test_case!(unpacked_arguments_infer_templates_before_closures);
+test_case!(array_multisort_reorders_every_array);
+test_case!(var_docblock_on_a_destructuring_assignment);
+test_case!(unset_releases_a_reference);
+test_case!(define_with_reordered_named_arguments);
+test_case!(callable_string_requiring_an_optional_argument);
+test_case!(array_map_callback_arity_follows_the_arrays);
+test_case!(use_const_imports_in_docblock_types);
+test_case!(long_elseif_chain_finds_repeated_conditions);
+test_case!(join_is_declared_as_implode);
+test_case!(class_constant_arithmetic_on_earlier_constants);
+test_case!(type_check_of_coalesced_offset_keeps_else_branch);
+test_case!(properties_of_cycle_expands_once);
+test_case!(get_class_methods_returns_non_falsy_names);
+test_case!(pdo_error_info_may_hold_null);
+test_case!(array_object_exchange_array_takes_object_or_array);
+test_case!(array_sum_and_product_take_bool_null_and_numeric_strings);
+test_case!(strlen_condition_narrows_to_non_empty_string);
+test_case!(isset_arguments_assume_earlier_ones_set);
+test_case!(server_headers_and_environment_may_be_empty);
+test_case!(instanceof_trait_is_always_false);
+test_case!(override_adding_native_parameter_type_over_untyped);
+test_case!(property_write_forgets_aliased_object_property);
+test_case!(array_slice_renumbers_int_keys_and_date_create_now);
+test_case!(natives_forward_named_arguments);
+test_case!(filter_var_with_unknown_flags_may_return_null_or_array);
+test_case!(truthy_check_drops_empty_shape_from_union);
+test_case!(exact_count_narrows_optional_shape_keys);
+test_case!(negated_is_a_with_class_string_keeps_subject);
+test_case!(identical_shapes_drop_conflicting_optional_keys);
+test_case!(loop_counter_on_isset_offset_converges);
+test_case!(loop_born_counter_widens);
+test_case!(assert_if_false_on_two_variables_is_one_disjunction);
+test_case!(prelude_handlers_and_digests);
+test_case!(increment_past_int_limits_is_float);
+test_case!(power_of_int_range);
+test_case!(concat_stringable_template);
+test_case!(instanceof_unknown_class_keeps_declared_type);
+test_case!(first_class_callable_of_deprecated);
+test_case!(deprecated_class_static_access);
+test_case!(assertion_of_missing_class);
+test_case!(closure_writes_forget_captured_properties);
+test_case!(isset_after_offset_read_is_not_redundant);
+test_case!(negated_nested_isset_keeps_parent_optional);
+test_case!(destructuring_partly_scalar_source);
+test_case!(psl_shape_with_only_optional_fields);
+test_case!(non_empty_shape_with_one_possible_key);
+test_case!(non_empty_shape_survives_combination);
+test_case!(loose_array_equality_does_not_narrow_items);
+test_case!(loose_equality_with_template_uses_bound);
+test_case!(template_intersected_with_object_is_not_null);
+test_case!(callable_object_intersected_with_interface);
+test_case!(destructuring_key_is_evaluated_once);
+test_case!(named_variadic_of_builtin);
+test_case!(falsy_keyword_in_asserted_union);
+test_case!(constant_array_with_implicit_keys);
+test_case!(scalar_widening_keeps_string_refinement);
+test_case!(array_merge_possibly_empty_spread);
+test_case!(array_replace_of_lists_is_list);
+test_case!(array_column_of_generic_rows);
+test_case!(array_diff_key_keeps_shapes_and_lists);
+test_case!(sealed_list_against_ranged_rest_keys);
+test_case!(template_array_key_fits_native_array);
+test_case!(array_literal_unknown_key_overwrites);
+test_case!(generic_spread_may_overwrite_known_keys);
+test_case!(spread_of_shape_union);
+test_case!(sealed_list_plus_sealed_list);
+test_case!(long_switch_keeps_earlier_cases);
+test_case!(switch_case_expression_sees_earlier_cases);
+test_case!(xor_condition_narrows);
+test_case!(instanceof_keeps_template_arguments);
+test_case!(identity_with_iterable_keeps_object_arguments);
+test_case!(assert_generic_narrows_arguments);
+test_case!(non_empty_mixed_return_is_checked);
+test_case!(coalesce_of_never_defined_variable);
+test_case!(imagick_known_shapes);
+test_case!(nested_read_of_never_key_falls_back);
+test_case!(type_check_through_nullable_property_chain);
+test_case!(by_reference_foreach_with_break_writes_back);
+test_case!(redis_matches_phpredis_six);
+test_case!(array_merge_of_shape_union);
+test_case!(shape_split_against_shape_union);
+test_case!(array_map_over_shape_union);
+test_case!(read_only_reference_capture_keeps_clauses);
+test_case!(int_index_skips_string_keys);
+test_case!(self_bounded_template);
+test_case!(inferred_generator_return_type);
+test_case!(loop_conditions_after_assignment_free_body);
+test_case!(contravariant_template_use_site);
+test_case!(contravariant_template_declarations);
+test_case!(gmp_constructor_before_php82, {
+    let mut settings = default_test_settings();
+    settings.version = mago_php_version::PHPVersion::PHP81;
+    settings
+});
+test_case!(array_shift_pop_known_items);
+test_case!(get_debug_type_unknown_names);
+test_case!(isset_always_set_argument);
+test_case!(is_callable_on_arrays_that_cannot_be_callable);
+test_case!(loose_equality_with_int_narrows_string_to_numeric);
+test_case!(array_write_at_unbounded_template_offset);
+test_case!(in_array_intersection_without_repeats);
+test_case!(variable_variable_name_read_under_isset);
+test_case!(paradox_in_long_or_of_and_operands);
+test_case!(compound_property_write_evaluates_object_once);
+test_case!(nested_property_narrowing_after_parent_not_null);
+test_case!(void_template_reads_as_null);
+test_case!(non_empty_offset_in_loop_and_assigned_condition);
+test_case!(template_bound_naming_earlier_template);
+test_case!(negated_checks_on_signed_callable);
+test_case!(array_identity_keeps_callable_objects);
+test_case!(generic_array_intersected_with_shape, expected_issue_counts = [("invalid-param-tag", 1)]);
+test_case!(nested_offset_narrowing_keeps_null_parent);
+test_case!(assert_sealed_shape_on_shape_union);
+test_case!(class_string_union_binds_template_with_union_bound);
+test_case!(static_call_through_intersection_uses_mixin);
+test_case!(first_class_callable_nested_static_return);
+test_case!(inherited_constructor_binds_nested_template);
+test_case!(mixin_argument_nests_class_template);
+test_case!(mixin_keeps_receiver_projection);
+test_case!(star_receiver_returned_generic_keeps_projection);
+test_case!(template_in_callable_of_intersection);
+test_case!(float_to_string_matches_php);
+test_case!(non_zero_int_concat_is_non_falsy);
+test_case!(soap_signatures_match_php);
+test_case!(basename_of_root_is_empty);
+test_case!(array_column_keeps_non_empty_rows);
+test_case!(offset_keyed_by_written_property_is_forgotten);
+test_case!(imported_function_never_falls_back_to_global);
+test_case!(self_reference_in_untaken_constant_branch);
+test_case!(assertion_on_unknown_parameter, expected_issue_counts = [("invalid-assertion-tag", 2)]);
+test_case!(override_of_newer_native_method_php85, {
+    let mut settings = default_test_settings();
+    settings.version = mago_php_version::PHPVersion::PHP85;
+    settings
+});
+test_case!(method_exists_allows_newer_native_method_php85, {
+    let mut settings = default_test_settings();
+    settings.version = mago_php_version::PHPVersion::PHP85;
+    settings
+});
+test_case!(
+    array_is_list_of_open_shape_with_optional_keys,
+    expected_issue_counts = [("docblock-type-contradiction", 2)]
+);
+test_case!(array_shift_pop_leave_known_list);
+test_case!(unpacking_into_array_unshift_keeps_string_keys);
+test_case!(string_key_write_into_list_keeps_items);
+test_case!(empty_array_survives_disjoint_shape_join);
+test_case!(class_constant_reads_earlier_global_constant);
+test_case!(iterable_binds_array_or_traversable_templates);
+test_case!(string_offset_increment_and_assign_op);
+test_case!(isset_string_offset_keeps_unset_case);
+test_case!(arithmetic_offset_narrowing);
+test_case!(condition_assignment_after_exiting_if);
+test_case!(elseif_condition_assignment_reaches_later_branches);
+test_case!(globals_array_write_widens_caller_variable);
+test_case!(float_finite_infinite_and_nan_subtypes);
+test_case!(strict_arithmetic_overflow_to_float, {
+    let mut settings = default_test_settings();
+    settings.strict_arithmetic = true;
+    settings
+});
+test_case!(sprintf_folding_matches_php);
+test_case!(float_array_keys_become_ints, {
+    let mut settings = default_test_settings();
+    settings.strict_arithmetic = true;
+    settings
+});
+test_case!(modulo_by_php_int_min);
+test_case!(finite_float_loosely_equal_to_int);
+test_case!(float_literal_comparison_bounds);
+test_case!(rounding_and_abs_keep_float_kinds);
+test_case!(range_with_float_step);
+test_case!(one_way_comparison_bounds);
+test_case!(arithmetic_inside_loops);
+test_case!(finite_float_arithmetic);
+test_case!(float_constant_values);
+test_case!(numeric_strings_from_numbers);
+test_case!(json_encode_of_special_floats);
+test_case!(json_encode_depth_and_keys);
+test_case!(json_encode_depth_outside_int32_php85, {
+    let mut settings = default_test_settings();
+    settings.version = mago_php_version::PHPVersion::PHP85;
+    settings
+});
+test_case!(json_encode_depth_outside_int32_php86, {
+    let mut settings = default_test_settings();
+    settings.version = mago_php_version::PHPVersion::PHP86;
+    settings
+});
+test_case!(json_exception_with_throw_on_error);
+test_case!(json_decode_and_validate_arguments);
+test_case!(filter_validate_float_is_finite);
+test_case!(float_cast_of_string);
+test_case!(int_cast_of_out_of_range_floats);
+test_case!(scalar_conversion_functions);
+test_case!(float_kind_checks);
+test_case!(float_literal_identity_on_ints);
+test_case!(rand_with_inverted_bounds);
+test_case!(numeric_string_grammar);
+test_case!(range_of_numeric_strings);
+test_case!(type_checks_on_special_floats);
+test_case!(switch_case_null_on_scalars);
+test_case!(bool_and_null_ordering);
+test_case!(casts_of_overflowing_strings);
+test_case!(string_loosely_equal_to_infinity);
+test_case!(integer_power_overflow_like_php);
+test_case!(strict_arithmetic_bounded_loop_counters, {
+    let mut settings = default_test_settings();
+    settings.strict_arithmetic = true;
+    settings
+});
+test_case!(strict_arithmetic_bounded_library_results, {
+    let mut settings = default_test_settings();
+    settings.strict_arithmetic = true;
+    settings
+});
+test_case!(strict_arithmetic_library_overflow, {
+    let mut settings = default_test_settings();
+    settings.strict_arithmetic = true;
+    settings
+});
+test_case!(array_filter_callback_follows_the_mode);
+test_case!(array_filter_callback_with_an_unknown_mode);
+test_case!(issue_3078);
+test_case!(issue_3079);
+test_case!(issue_3075);
+test_case!(
+    ignored_nullable_return_argument_unpacking,
+    expected_issue_counts = [("invalid-argument", 1), ("mixed-argument", 1)]
+);
+test_case!(ignored_nullable_return_array_spread, expected_issue_counts = [("invalid-array-element", 1)]);
+test_case!(ignored_nullable_return_comparison_operand);
+test_case!(ignored_nullable_return_destructuring_source);
+test_case!(ignored_nullable_return_property_access, expected_issue_counts = [("null-property-access", 1)]);
+test_case!(ignored_nullable_return_spaceship_operand);
+test_case!(ignored_nullable_return_static_access, expected_issue_counts = [("possibly-null-property-access", 1)]);
+test_case!(
+    ignored_nullable_return_template_constraint,
+    expected_issue_counts = [("template-constraint-violation", 1), ("null-argument", 1)]
+);
+test_case!(ignored_nullable_return_template_result);
+test_case!(ignored_nullable_return_throw, expected_issue_counts = [("invalid-throw", 1)]);
+test_case!(ignored_nullable_return_yield_from, expected_issue_counts = [("yield-from-non-iterable", 1)]);
+test_case!(issue_3085);
+test_case!(declare_body_is_analyzed);
+test_case!(impure_call_through_alias);
+test_case!(issue_3100);
+test_case!(shell_execution);
+test_case!(increments_are_not_remembered);
+test_case!(return_docblock_keeps_undescribed_native_members);
+test_case!(instanceof_on_iterable);
+test_case!(append_widens_general_array_keys);
+test_case!(docblock_number_literals);
+test_case!(variadic_callable_parameters);
+test_case!(invokable_object_signature_is_checked);
+test_case!(switch_true_with_always_matching_last_case);
+test_case!(property_bound_by_reference_is_read);
+test_case!(finally_continues_from_normal_completion);
+test_case!(finally_runs_before_break_and_continue);
+test_case!(mbstring_accepts_nested_arrays);
+test_case!(array_keys_with_filter_value);
+test_case!(min_max_of_array_cover_every_element);
+test_case!(sprintf_positional_and_star_formats);
+test_case!(unpacked_string_keys_into_builtin_variadic);
+test_case!(closure_parameter_null_default_keeps_null);
+test_case!(docblock_callable_reference_parameters);
+test_case!(invariant_template_argument);
+test_case!(shape_intersection_respects_general_array_keys);
+test_case!(many_shapes_keep_shared_required_key);
+test_case!(sealed_list_write_past_end);
+test_case!(strict_comparison_proves_key_exists);
+test_case!(readonly_initialized_through_self_call);
+test_case!(condition_increment_applies_once);
+test_case!(target_operands_evaluated_once);
+test_case!(type_assertion_rules_out_null_in_clauses);
+test_case!(leaving_loop_path_does_not_reach_next_iteration);
+test_case!(narrowed_key_refines_recorded_offset);
+test_case!(write_under_unknown_index_widens_known_elements);
+test_case!(string_key_may_overwrite_integer_key);
+test_case!(foreach_destructuring_key_changed_by_loop);
+test_case!(nested_arithmetic_offset_narrowing);
+test_case!(mb_strlen_with_encoding_does_not_narrow);
+test_case!(derived_array_key_fits_native_array);
+test_case!(write_under_own_key_template);
+test_case!(instanceof_generic_keeps_child_bound);
+test_case!(static_call_on_class_string_through_generic_mixin);
+test_case!(magic_method_tag_templates);
+test_case!(closure_in_argument_branch_gets_parameter_types);
+test_case!(closure_in_array_argument_gets_element_signature);
+test_case!(issue_3084);
+test_case!(issue_3091);
+test_case!(issue_3098);
+test_case!(issue_3105);
+test_case!(issue_3106);
+test_case!(issue_3108);
+test_case!(issue_3109);
+test_case!(issue_3110);
+test_case!(issue_3111, {
+    let mut s = crate::framework::default_test_settings();
+    s.find_overly_wide_return_types = true;
+    s
+});
+test_case!(issue_3115);
+test_case!(issue_3116);
+test_case!(issue_1985);
+test_case!(issue_3117);
+test_case!(issue_3119);
+test_case!(issue_3120, vendored);
+test_case!(issue_3125);
+test_case!(issue_3126);
+test_case!(static_calls_after_method_exists_on_static);
+test_case!(template_keeps_ignored_falsable_and_nullable);
+test_case!(this_out_narrows_returned_this);
+test_case!(first_class_callable_templates_bound_from_defaults);
+test_case!(typed_closure_parameter_keeps_template_hint);
+test_case!(builtin_method_list_and_shape_returns);
+test_case!(request_headers_and_xpath_namespace_nodes);
+test_case!(dns_records_are_lists);
+test_case!(openssl_key_details_always_have_bits_key_and_type);
+test_case!(properties_of_unknown_classes_are_mixed);
+test_case!(array_sum_of_literal_arrays_is_folded);
+test_case!(array_map_zips_equal_sizes_without_null);
+test_case!(date_types_from_literal_format);
+test_case!(proc_open_pipes_follow_descriptor_spec);
+test_case!(own_trait_binding_wins_over_parent);
+test_case!(interface_require_extends_is_enforced);
+test_case!(aggregate_iterates_through_own_get_iterator);
+test_case!(static_in_intersection_resolves_to_template_receiver);
+test_case!(this_passed_by_reference_is_not_reassigned);
+test_case!(isset_of_string_offset_on_string_is_allowed);
+test_case!(isset_on_uninitialized_typed_static_property);
+test_case!(static_call_on_object_after_method_exists);
+test_case!(property_exists_on_static_class_proves_property);
+test_case!(nullsafe_chain_through_nullable_property_keeps_null);
+test_case!(callback_type_checks_in_namespace_narrow);
+test_case!(array_find_narrows_through_callback);
+test_case!(array_filter_with_identity_assertion_callback);
+test_case!(non_null_assertion_through_coalesce_sets_offset);
+test_case!(strict_in_array_false_narrows_haystack);
+test_case!(static_variable_without_default_starts_null);
+test_case!(branch_method_call_forgets_property_clauses);
+test_case!(finally_ignores_try_only_assertions);
+test_case!(falsy_branch_null_keeps_mixed_nullable);
+test_case!(saved_condition_forgotten_after_foreach_and_catch);
+test_case!(rebound_reference_in_closure_keeps_outer_type);
+test_case!(string_function_result_narrows_subject);
+test_case!(regex_iterators_are_covariant);
+test_case!(recursive_iterator_children_may_be_null);
+test_case!(implode_single_argument_accepts_scalars);
+test_case!(simplexml_results_keep_subclass);
+test_case!(dom_collections_allow_offset_reads);
+test_case!(elseif_function_exists_guards_call);
+test_case!(conditioned_loop_continue_keeps_assigned_types);
+test_case!(large_constant_array_keeps_shape);
+test_case!(non_empty_key_drops_sealed_shapes_without_it);
+test_case!(static_class_string_indexes_class_map);
+test_case!(require_extends_through_sub_interface);
+test_case!(trait_require_extends_uses_parent_constructor);
+test_case!(element_assertion_does_not_narrow_parameter);
+test_case!(readonly_assigned_in_if_condition);
+test_case!(open_shape_intersection_merges_keys);
+test_case!(exhaustive_elseif_chain_defines_variable);
+test_case!(unpacked_list_infers_templates);
+test_case!(property_assertion_keeps_class_template);
+test_case!(php_int_size_is_four_or_eight);
+test_case!(item_write_after_try_creates_array);
+test_case!(array_column_optional_index_adds_int_keys);
+test_case!(instanceof_union_of_class_names_keeps_negative_branch);
+test_case!(instanceof_keeps_callable_object);
+test_case!(preg_split_offset_capture_pairs);
+test_case!(instanceof_static_keeps_generic_arguments);
+test_case!(parent_static_property_shares_self_slot);
+test_case!(array_merge_unordered_int_keys);
+test_case!(preg_split_pieces_follow_flags);
+test_case!(array_is_list_false_means_non_empty);
+test_case!(is_a_template_class_string_with_final_bound);
+test_case!(str_contains_narrows_haystack);
+test_case!(conditional_non_empty_mixed_branch_rejects_null);
+test_case!(negated_property_assertion_narrows);
+test_case!(assert_does_not_reapply_earlier_assertions);
+test_case!(array_spread_in_constant_expressions);
+test_case!(identity_of_literal_and_refined_scalars);
+test_case!(array_flip_duplicate_values);
+test_case!(static_property_write_evaluates_class_once);
+test_case!(template_intersection_with_scalar_argument);
+test_case!(growing_nested_arrays_in_loops);
+test_case!(uninferred_template_bound_uses_inferred_templates);
+test_case!(covariant_container_template_widens);
+test_case!(iterable_split_across_array_and_object);
+test_case!(positional_results_of_unordered_shapes);
+test_case!(array_is_list_on_shapes_with_list_keys);
+test_case!(foreach_keys_from_open_lists_stay_optional);
+test_case!(empty_array_kept_apart_from_shapes);
+test_case!(general_arrays_kept_apart_by_key_kind);
 
 #[test]
 #[cfg_attr(miri, ignore)]

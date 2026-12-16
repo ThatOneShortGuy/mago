@@ -145,6 +145,9 @@ where
             TypeKeyword::PureClosure => self.parse_callable_type(CallableTypeKind::PureClosure)?,
             TypeKeyword::Mixed => Type::Mixed(self.parse_keyword()?),
             TypeKeyword::NonEmptyMixed => Type::NonEmptyMixed(self.parse_keyword()?),
+            TypeKeyword::NonEmptyScalar => Type::NonEmptyScalar(self.parse_keyword()?),
+            TypeKeyword::CallableArray => Type::CallableArray(self.parse_keyword()?),
+            TypeKeyword::CallableObject => Type::CallableObject(self.parse_keyword()?),
             TypeKeyword::Null => Type::Null(self.parse_keyword()?),
             TypeKeyword::Void => Type::Void(self.parse_keyword()?),
             TypeKeyword::Never
@@ -183,6 +186,11 @@ where
             TypeKeyword::UnspecifiedLiteralInt => Type::UnspecifiedLiteralInt(self.parse_keyword()?),
             TypeKeyword::UnspecifiedLiteralString => Type::UnspecifiedLiteralString(self.parse_keyword()?),
             TypeKeyword::UnspecifiedLiteralFloat => Type::UnspecifiedLiteralFloat(self.parse_keyword()?),
+            TypeKeyword::FiniteFloat => Type::FiniteFloat(self.parse_keyword()?),
+            TypeKeyword::InfiniteFloat => Type::InfiniteFloat(self.parse_keyword()?),
+            TypeKeyword::PositiveInfiniteFloat => Type::PositiveInfiniteFloat(self.parse_keyword()?),
+            TypeKeyword::NegativeInfiniteFloat => Type::NegativeInfiniteFloat(self.parse_keyword()?),
+            TypeKeyword::NanFloat => Type::NanFloat(self.parse_keyword()?),
             TypeKeyword::Empty => Type::Empty(self.parse_keyword()?),
             TypeKeyword::EmptyScalar => Type::EmptyScalar(self.parse_keyword()?),
             TypeKeyword::NonEmptyUnspecifiedLiteralString => {
@@ -217,11 +225,13 @@ mod tests {
 
     use mago_allocator::LocalArena;
     use mago_database::file::FileId;
+    use mago_span::HasSpan;
     use mago_span::Position;
     use mago_span::Span;
 
     use crate::cst::r#type::CallableTypeKind;
     use crate::cst::r#type::IntRangeType;
+    use crate::cst::r#type::MemberReferenceSelector;
     use crate::cst::r#type::ReferenceKind;
     use crate::cst::r#type::Type;
     use crate::error::ParseError;
@@ -266,6 +276,25 @@ mod tests {
         assert!(matches!(parse(&arena, b"int"), Type::Int(_)));
         assert!(matches!(parse(&arena, b"INT"), Type::Int(_)));
         assert!(matches!(parse(&arena, b"non-empty-string"), Type::NonEmptyString(_)));
+    }
+
+    #[test]
+    fn single_generic_parameter_types_display_with_one_pair_of_angle_brackets() {
+        let arena = LocalArena::new();
+        for source in [
+            "key-of<Foo>",
+            "value-of<Foo>",
+            "new<Foo>",
+            "class-string<Foo>",
+            "interface-string<Foo>",
+            "enum-string<Foo>",
+            "trait-string<Foo>",
+            "class-like-string<Foo>",
+            "properties-of<Foo>",
+            "int-mask-of<Foo>",
+        ] {
+            assert_eq!(parse(&arena, source.as_bytes()).to_string(), source);
+        }
     }
 
     #[test]
@@ -424,6 +453,24 @@ mod tests {
     }
 
     #[test]
+    fn parses_member_reference_wildcard_selectors() {
+        let arena = LocalArena::new();
+
+        for input in [&b"self::FOO*"[..], b"self::*FOO", b"self::*FOO*", b"self::*"] {
+            let Type::MemberReference(reference) = parse(&arena, input) else {
+                panic!("expected a member reference for {}", String::from_utf8_lossy(input));
+            };
+            assert_eq!(reference.to_string().as_bytes(), input);
+            assert_eq!(reference.span().end.offset - reference.span().start.offset, input.len() as u32);
+        }
+
+        let Type::MemberReference(reference) = parse(&arena, b"self::*FOO*") else {
+            panic!("expected a member reference");
+        };
+        assert!(matches!(reference.member, MemberReferenceSelector::Contains(_, i, _) if i.value == b"FOO"));
+    }
+
+    #[test]
     fn parses_literal_string() {
         let arena = LocalArena::new();
         let Type::LiteralString(literal) = parse(&arena, b"'hello'") else { panic!() };
@@ -442,7 +489,7 @@ mod tests {
         assert!(matches!(parse(&arena, b".1e+"), Type::LiteralFloat(_)));
         assert!(matches!(parse(&arena, b"1e"), Type::LiteralInt(_)));
         assert!(matches!(parse(&arena, b"1e+"), Type::LiteralInt(_)));
-        assert!(matches!(parse(&arena, b"3.e"), Type::LiteralInt(_)));
+        assert!(matches!(parse(&arena, b"3.e"), Type::LiteralFloat(_)));
 
         let _ = parse(&arena, b".1E.111.12E1ra");
     }

@@ -6,12 +6,14 @@ use mago_bytes::BytesDisplay;
 use mago_codex::context::ScopeContext;
 use mago_span::HasSpan;
 use mago_syntax::cst::ArrowFunction;
+use mago_syntax::cst::Node;
 use mago_word::word;
 
 use crate::analyzable::Analyzable;
 use crate::artifacts::AnalysisArtifacts;
 use crate::context::Context;
 use crate::context::block::BlockContext;
+use crate::context::utils::inherit_too_wide_thrown_exceptions;
 use crate::error::AnalysisError;
 use crate::statement::attributes::AttributeTarget;
 use crate::statement::attributes::analyze_attributes;
@@ -20,6 +22,7 @@ use crate::statement::function_like::analyze_function_like;
 use crate::statement::function_like::resolve_closure_like_type;
 use crate::statement::function_like::unused_parameter;
 use crate::utils::expression::variable::get_variables_referenced_in_expression;
+use crate::utils::expression::variable::get_variables_with_mutated_objects;
 use crate::utils::expression::variable::is_readonly_property_chain;
 use crate::utils::missing_type_hints;
 
@@ -76,6 +79,13 @@ impl<'ast, 'arena> Analyzable<'ast, 'arena> for ArrowFunction<'arena> {
         let variables = get_variables_referenced_in_expression(self.expression, true);
         let params = self.parameter_list.parameters.iter().map(|param| param.variable.name).collect::<HashSet<_>>();
 
+        let (mutated_objects, writes_static_property) =
+            get_variables_with_mutated_objects(Node::Expression(self.expression));
+        block_context.closure_writes_static_properties |= writes_static_property;
+        if self.r#static.is_none() && mutated_objects.contains(b"$this".as_slice()) {
+            block_context.closure_captured_variables.insert(word(b"$this"));
+        }
+
         for (variable, _) in variables {
             if variable == b"$this" || params.contains(&variable) {
                 continue;
@@ -88,6 +98,9 @@ impl<'ast, 'arena> Analyzable<'ast, 'arena> for ArrowFunction<'arena> {
             }
 
             block_context.add_conditionally_referenced_variable(variable);
+            if mutated_objects.contains(variable) {
+                block_context.closure_captured_variables.insert(variable_atom);
+            }
 
             if let Some(existing_type) = block_context.locals.get(&variable_atom).cloned() {
                 inner_block_context.locals.insert(variable_atom, existing_type);
@@ -140,8 +153,11 @@ impl<'ast, 'arena> Analyzable<'ast, 'arena> for ArrowFunction<'arena> {
             self.return_type_hint.as_ref(),
         );
 
-        let inferred_parameter_types = artifacts.inferred_parameter_types.take();
-        let inferred_return_type = artifacts.inferred_return_type.take();
+        let (inferred_parameter_types, inferred_return_type) =
+            match artifacts.closure_signature_hints.remove(&self.span()) {
+                Some((parameter_types, return_type)) => (Some(parameter_types), return_type),
+                None => (artifacts.inferred_parameter_types.take(), artifacts.inferred_return_type.take()),
+            };
         let inner_artifacts = analyze_function_like(
             context,
             artifacts,
@@ -152,6 +168,10 @@ impl<'ast, 'arena> Analyzable<'ast, 'arena> for ArrowFunction<'arena> {
             inferred_parameter_types,
             inferred_return_type,
         )?;
+
+        if block_context.flags.inside_call() {
+            inherit_too_wide_thrown_exceptions(context, block_context, &inner_block_context);
+        }
 
         let resulting_closure = resolve_closure_like_type(
             context,

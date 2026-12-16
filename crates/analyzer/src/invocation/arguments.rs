@@ -11,6 +11,8 @@ use mago_codex::ttype::TType;
 use mago_codex::ttype::add_union_type;
 use mago_codex::ttype::atomic::TAtomic;
 use mago_codex::ttype::atomic::callable::TCallable;
+use mago_codex::ttype::atomic::callable::TCallableSignature;
+use mago_codex::ttype::atomic::callable::parameter::TCallableParameter;
 use mago_codex::ttype::cast::cast_atomic_to_callable;
 use mago_codex::ttype::combiner::CombinerOptions;
 use mago_codex::ttype::comparator::ComparisonResult;
@@ -35,6 +37,7 @@ use crate::context::Context;
 use crate::context::block::BlockContext;
 use crate::error::AnalysisError;
 use crate::invocation::InvocationTarget;
+use crate::utils::docblock::docblock_variant;
 use crate::utils::get_type_diff;
 
 /// Checks if an argument can be passed by reference.
@@ -54,7 +57,17 @@ pub(super) fn is_argument_mutated_by_reference(
         return !argument_type.is_int();
     }
 
-    declared_by_reference
+    declared_by_reference && (argument_type.has_mixed() || !moves_only_the_array_pointer(invocation_target))
+}
+
+/// `end()`, `reset()`, `next()` and `prev()` take the array by reference only to move its internal pointer, so a
+/// known array keeps its type; a `mixed` one still learns it is an array or an object.
+fn moves_only_the_array_pointer(invocation_target: &InvocationTarget<'_>) -> bool {
+    matches!(
+        invocation_target.get_function_like_identifier(),
+        Some(FunctionLikeIdentifier::Function(name))
+            if [b"end".as_slice(), b"reset", b"next", b"prev"].iter().any(|function| name.as_bytes().eq_ignore_ascii_case(function))
+    )
 }
 
 fn requires_referenceable_argument(invocation_target: &InvocationTarget<'_>, declared_by_reference: bool) -> bool {
@@ -109,8 +122,25 @@ where
     let referenced_parameter =
         referenced_parameter && (argument_offset != usize::MAX || argument_expression.is_referenceable(false));
 
+    let mut branch_closures = Vec::new();
+    if !matches!(argument_expression.unparenthesized(), Expression::Closure(_) | Expression::ArrowFunction(_)) {
+        for_each_closure_in_branches(argument_expression, &mut |span| branch_closures.push(span));
+    }
+
+    let mut element_closures = Vec::new();
+    if let Some(expected_type) = closure_parameter_type {
+        register_element_closure_hints(context, artifacts, argument_expression, expected_type, &mut element_closures);
+    }
+
     let (inferred_parameter_types, inferred_return_type) =
         match closure_parameter_type.map(|closure_type| closure_signature_hints(context, closure_type)) {
+            Some(hints) if !branch_closures.is_empty() => {
+                for span in &branch_closures {
+                    artifacts.closure_signature_hints.insert(*span, hints.clone());
+                }
+
+                (None, None)
+            }
             Some((parameter_types, return_type)) => (Some(parameter_types), return_type),
             None => (None, None),
         };
@@ -151,6 +181,9 @@ where
     block_context.flags.set_inside_unset(was_inside_unset);
     artifacts.inferred_parameter_types = inferred_parameter_types;
     artifacts.inferred_return_type = inferred_return_type;
+    for span in branch_closures.iter().chain(&element_closures) {
+        artifacts.closure_signature_hints.remove(span);
+    }
 
     let argument_type =
         artifacts.get_rc_expression_type(argument_expression).cloned().unwrap_or_else(|| Rc::new(get_mixed()));
@@ -218,7 +251,7 @@ pub fn verify_argument_type<'arena, A>(
     if input_type.is_never() {
         let argument_subject = argument_subject();
         let target_name_str = invocation_target.guess_name(context);
-        context.collector.report_with_code(
+        let (code, issue) = docblock_variant(
             IssueCode::NoValue,
             Issue::error(format!(
                 "{argument_subject} passed to {target_kind_str} `{target_name_str}` has type `never`, meaning it cannot produce a value.",
@@ -236,7 +269,9 @@ pub fn verify_argument_type<'arena, A>(
             .with_help(
                 "Review preceding logic to ensure this argument can receive a value, or remove if unreachable."
             ),
+            input_type.from_docblock(),
         );
+        context.collector.report_with_code(code, issue);
 
         return;
     }
@@ -427,6 +462,18 @@ pub fn verify_argument_type<'arena, A>(
                 } else if let Some(callable) = cast_atomic_to_callable(atomic, context.codebase, None) {
                     match callable.as_ref() {
                         TCallable::Alias(id) => get_signature_of_function_like_identifier(id, context.codebase)
+                            .filter(|_| {
+                                !atomic.is_object_type()
+                                    || is_contained_by(
+                                        context.codebase,
+                                        &TUnion::from_atomic(TAtomic::Callable(TCallable::Alias(*id))),
+                                        parameter_type,
+                                        false,
+                                        false,
+                                        false,
+                                        &mut ComparisonResult::new(),
+                                    )
+                            })
                             .is_some_and(|signature| {
                                 let required = signature
                                     .get_parameters()
@@ -437,8 +484,16 @@ pub fn verify_argument_type<'arena, A>(
                                 parameter_type.types.iter().all(|container| match container {
                                     TAtomic::Callable(TCallable::Signature(container_signature)) => {
                                         let parameters = container_signature.get_parameters();
-                                        parameters.last().is_some_and(|parameter| parameter.is_variadic())
-                                            || required <= parameters.len()
+                                        let arity_fits =
+                                            parameters.last().is_some_and(|parameter| parameter.is_variadic())
+                                                || required
+                                                    <= parameters
+                                                        .iter()
+                                                        .filter(|parameter| !parameter.has_default())
+                                                        .count();
+
+                                        arity_fits
+                                            && variadic_accepts_remaining_parameters(context, &signature, parameters)
                                     }
                                     _ => true,
                                 })
@@ -512,6 +567,10 @@ where
     let mut reported_an_error = false;
 
     for atomic_type in argument_value_type.types.as_ref() {
+        if atomic_type.is_null() && argument_value_type.ignore_nullable_issues() && !argument_value_type.is_null() {
+            continue;
+        }
+
         if let Some(value_parameter) = get_iterable_value_parameter(atomic_type, context.codebase) {
             potential_element_types.push(value_parameter);
 
@@ -615,4 +674,127 @@ where
     }
 
     (parameter_types, return_type)
+}
+
+/// Whether the variadic parameter a callable ends with, if any, accepts every parameter of `container_parameters`
+/// from its own position on: `sum(int ...$numbers)` cannot be called with `(int, string)`.
+fn variadic_accepts_remaining_parameters<A>(
+    context: &Context<'_, '_, A>,
+    signature: &TCallableSignature,
+    container_parameters: &[TCallableParameter],
+) -> bool
+where
+    A: Arena,
+{
+    let parameters = signature.get_parameters();
+    let Some(variadic_type) = parameters
+        .last()
+        .filter(|parameter| parameter.is_variadic())
+        .and_then(|parameter| parameter.get_type_signature())
+        .filter(|variadic_type| !variadic_type.has_template_types())
+    else {
+        return true;
+    };
+
+    container_parameters.iter().skip(parameters.len() - 1).filter_map(|parameter| parameter.get_type_signature()).all(
+        |container_type| {
+            container_type.is_mixed()
+                || container_type.has_template_types()
+                || is_contained_by(
+                    context.codebase,
+                    container_type,
+                    variadic_type,
+                    false,
+                    false,
+                    false,
+                    &mut ComparisonResult::new(),
+                )
+        },
+    )
+}
+
+/// Calls `visit` with the span of every closure an argument may evaluate to through its branches: the arms of a
+/// ternary or `match`, and both sides of `??`.
+pub(crate) fn for_each_closure_in_branches(expression: &Expression<'_>, visit: &mut impl FnMut(Span)) {
+    match expression.unparenthesized() {
+        closure @ (Expression::Closure(_) | Expression::ArrowFunction(_)) => visit(closure.span()),
+        Expression::Conditional(conditional) => {
+            if let Some(then) = conditional.then {
+                for_each_closure_in_branches(then, visit);
+            }
+
+            for_each_closure_in_branches(conditional.r#else, visit);
+        }
+        Expression::Binary(binary) if binary.operator.is_null_coalesce() => {
+            for_each_closure_in_branches(binary.lhs, visit);
+            for_each_closure_in_branches(binary.rhs, visit);
+        }
+        Expression::Match(r#match) => {
+            for arm in r#match.arms.iter() {
+                for_each_closure_in_branches(arm.expression(), visit);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Gives the closures an array-literal argument holds, directly or in nested arrays, the signature of the element
+/// type the parameter expects (`list<callable(T): U>`).
+fn register_element_closure_hints<A>(
+    context: &Context<'_, '_, A>,
+    artifacts: &mut AnalysisArtifacts,
+    expression: &Expression<'_>,
+    expected_type: &TUnion,
+    registered: &mut Vec<Span>,
+) where
+    A: Arena,
+{
+    let elements = match expression.unparenthesized() {
+        Expression::Array(array) => &array.elements,
+        Expression::LegacyArray(array) => &array.elements,
+        Expression::List(list) => &list.elements,
+        _ => return,
+    };
+
+    let Some(value_type) =
+        expected_type.types.iter().find_map(|atomic| get_iterable_value_parameter(atomic, context.codebase))
+    else {
+        return;
+    };
+
+    for element in elements.iter() {
+        if element.is_variadic() {
+            continue;
+        }
+
+        let Some(value) = element.get_value() else {
+            continue;
+        };
+
+        match value.unparenthesized() {
+            closure @ (Expression::Closure(_) | Expression::ArrowFunction(_)) => {
+                artifacts.closure_signature_hints.insert(closure.span(), closure_signature_hints(context, &value_type));
+                registered.push(closure.span());
+            }
+            nested => register_element_closure_hints(context, artifacts, nested, &value_type, registered),
+        }
+    }
+}
+
+/// Whether an argument evaluates to a closure through its branches or holds closures as array elements.
+pub(crate) fn holds_closure(expression: &Expression<'_>) -> bool {
+    let mut found = false;
+    for_each_closure_in_branches(expression, &mut |_| found = true);
+    if found {
+        return true;
+    }
+
+    let elements = match expression.unparenthesized() {
+        Expression::Array(array) => &array.elements,
+        Expression::LegacyArray(array) => &array.elements,
+        Expression::List(list) => &list.elements,
+        _ => return false,
+    };
+
+    elements.iter().any(|element| !element.is_variadic() && element.get_value().is_some_and(holds_closure))
 }

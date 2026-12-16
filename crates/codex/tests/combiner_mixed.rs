@@ -140,10 +140,10 @@ fn truthy_mixed_then_nontruthy_int_yields_nonnull() {
 }
 
 #[test]
-fn nontruthy_int_then_truthy_mixed_yields_truthy_mixed() {
+fn nontruthy_int_then_truthy_mixed_yields_nonnull() {
     let r = combine_default(vec![t_int(), mixed_truthy()]);
     assert_eq!(r.len(), 1);
-    assert_eq!(atomic_id_string(&r[0]), "truthy-mixed");
+    assert_eq!(atomic_id_string(&r[0]), "nonnull");
 }
 
 #[test]
@@ -178,10 +178,10 @@ fn falsy_mixed_with_null_preserves_falsy() {
 }
 
 #[test]
-fn truthy_mixed_first_then_null_yields_nonnull() {
+fn truthy_mixed_first_then_null_yields_vanilla() {
     let r = combine_default(vec![mixed_truthy(), null()]);
     assert_eq!(r.len(), 1);
-    assert_eq!(atomic_id_string(&r[0]), "nonnull");
+    assert_eq!(atomic_id_string(&r[0]), "mixed");
 }
 
 #[test]

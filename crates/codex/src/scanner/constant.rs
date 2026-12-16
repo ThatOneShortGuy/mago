@@ -5,6 +5,7 @@ use mago_phpdoc_syntax::cst::TagValue;
 use mago_reporting::Annotation;
 use mago_reporting::Issue;
 use mago_span::HasSpan;
+use mago_syntax::cst::Argument;
 use mago_syntax::cst::Constant;
 use mago_syntax::cst::Expression;
 use mago_syntax::cst::FunctionCall;
@@ -42,7 +43,10 @@ where
     let verdict = evaluate_version_attributes(&constant.attribute_lists, context, context.php_version);
 
     let attributes = scan_attribute_lists(&constant.attribute_lists, context, scope, None);
-    let document = parse_docblock(context, constant);
+    let document = parse_docblock(
+        context,
+        constant.attribute_lists.first().map_or_else(|| constant.span(), |list| list.span().join(constant.span())),
+    );
 
     let flags = MetadataFlags::origin_flags(context.file.file_type);
 
@@ -84,15 +88,20 @@ where
     };
 
     let function_name = identifier.value();
-    if function_name != b"define" {
+    if !function_name.trim_prefix(b"\\").eq_ignore_ascii_case(b"define") {
         return None;
     }
 
-    let [first_arg, value_arg] = define.argument_list.arguments.as_slice() else {
+    let [first_arg, second_arg] = define.argument_list.arguments.as_slice() else {
         return None;
     };
 
-    let Expression::Literal(Literal::String(name_string)) = first_arg.value() else {
+    let (name_arg, value_arg) = match first_arg {
+        Argument::Named(named) if named.name.value == b"value" => (second_arg, first_arg),
+        _ => (first_arg, second_arg),
+    };
+
+    let Expression::Literal(Literal::String(name_string)) = name_arg.value() else {
         return None;
     };
 

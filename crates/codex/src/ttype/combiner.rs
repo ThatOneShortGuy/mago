@@ -15,6 +15,8 @@ static ATOM_VOID: LazyLock<Word> = LazyLock::new(|| word("void"));
 static ATOM_NULL: LazyLock<Word> = LazyLock::new(|| word("null"));
 static ATOM_STRING: LazyLock<Word> = LazyLock::new(|| word("string"));
 static ATOM_FLOAT: LazyLock<Word> = LazyLock::new(|| word("float"));
+static ATOM_SPECIAL_FLOATS: LazyLock<[Word; 3]> =
+    LazyLock::new(|| [word("positive-infinite-float"), word("negative-infinite-float"), word("nan-float")]);
 static ATOM_INT: LazyLock<Word> = LazyLock::new(|| word("int"));
 static ATOM_MIXED: LazyLock<Word> = LazyLock::new(|| word("mixed"));
 static ATOM_SCALAR: LazyLock<Word> = LazyLock::new(|| word("scalar"));
@@ -81,6 +83,8 @@ pub const DEFAULT_INTEGER_COMBINATION_THRESHOLD: u16 = 128;
 pub struct CombinerOptions {
     /// When true, empty arrays are overwritten by non-empty arrays during combination.
     pub overwrite_empty_array: bool,
+    /// When true, an empty array makes the keys of array shapes optional instead of staying apart.
+    pub fold_empty_array: bool,
     /// Maximum number of sealed arrays to track before generalizing.
     pub array_combination_threshold: u16,
     /// Maximum number of literal strings to track before generalizing to string.
@@ -93,6 +97,7 @@ impl Default for CombinerOptions {
     fn default() -> Self {
         Self {
             overwrite_empty_array: false,
+            fold_empty_array: false,
             array_combination_threshold: DEFAULT_ARRAY_COMBINATION_THRESHOLD,
             string_combination_threshold: DEFAULT_STRING_COMBINATION_THRESHOLD,
             integer_combination_threshold: DEFAULT_INTEGER_COMBINATION_THRESHOLD,
@@ -101,6 +106,13 @@ impl Default for CombinerOptions {
 }
 
 impl CombinerOptions {
+    /// The options for combining the types nested inside an array or generic: an empty array there is a value of its
+    /// own, never overwritten.
+    #[must_use]
+    pub fn nested(self) -> Self {
+        Self { overwrite_empty_array: false, fold_empty_array: false, ..self }
+    }
+
     /// Create options with overwrite_empty_array set to true.
     #[inline]
     #[must_use]
@@ -175,6 +187,22 @@ pub fn combine(types: Vec<TAtomic>, codebase: &CodebaseMetadata, options: Combin
         return types;
     }
 
+    if let Some(int_keyed_arrays) = split_int_keyed_arrays(&types) {
+        let (int_keyed_arrays, other_types): (Vec<_>, Vec<_>) =
+            types.into_iter().enumerate().partition(|(index, _)| int_keyed_arrays.contains(index));
+
+        let mut combined = combine(other_types.into_iter().map(|(_, atomic)| atomic).collect(), codebase, options);
+        if !combined.iter().any(TAtomic::is_mixed) {
+            combined.extend(combine(
+                int_keyed_arrays.into_iter().map(|(_, atomic)| atomic).collect(),
+                codebase,
+                options,
+            ));
+        }
+
+        return combined;
+    }
+
     let mut combination = TypeCombination::new();
 
     for atomic in types {
@@ -190,6 +218,23 @@ pub fn combine(types: Vec<TAtomic>, codebase: &CodebaseMetadata, options: Combin
     combination.integers.dedup();
     combination.literal_floats.sort_unstable();
     combination.literal_floats.dedup();
+    match combination.value_types.get(&*ATOM_FLOAT) {
+        Some(TAtomic::Scalar(TScalar::Float(TFloat::Float))) => {
+            for id in ATOM_SPECIAL_FLOATS.iter() {
+                combination.value_types.remove(id);
+            }
+        }
+        Some(TAtomic::Scalar(TScalar::Float(TFloat::Finite)))
+            if ATOM_SPECIAL_FLOATS.iter().all(|id| combination.value_types.contains_key(id)) =>
+        {
+            for id in ATOM_SPECIAL_FLOATS.iter() {
+                combination.value_types.remove(id);
+            }
+
+            combination.value_types.insert(*ATOM_FLOAT, TAtomic::Scalar(TScalar::float()));
+        }
+        _ => {}
+    }
 
     finalize_sealed_arrays(&mut combination.sealed_arrays, codebase);
 
@@ -244,8 +289,9 @@ pub fn combine(types: Vec<TAtomic>, codebase: &CodebaseMetadata, options: Combin
         combination.value_types.insert(*ATOM_BOOL, TAtomic::Scalar(TScalar::bool()));
     }
 
-    let generic_scalar = combination.value_types.contains_key(&*ATOM_STRING)
-        && combination.value_types.contains_key(&*ATOM_FLOAT)
+    let generic_scalar = combination.value_types.get(&*ATOM_STRING).is_some_and(
+        |string| matches!(string, TAtomic::Scalar(TScalar::String(string)) if *string == TString::general()),
+    ) && combination.value_types.contains_key(&*ATOM_FLOAT)
         && combination.value_types.contains_key(&*ATOM_BOOL)
         && combination.integers.iter().any(super::atomic::scalar::int::TInteger::is_unspecified);
     let integer_types = if generic_scalar { Vec::new() } else { TInteger::combine(combination.integers) };
@@ -330,9 +376,12 @@ pub fn combine(types: Vec<TAtomic>, codebase: &CodebaseMetadata, options: Combin
 
     new_types.extend(combination.sealed_arrays.into_iter().map(TAtomic::Array));
 
-    if new_types.len() == arrays_start && combination.flags.contains(CombinationFlags::HAS_EMPTY_ARRAY) {
+    if combination.flags.contains(CombinationFlags::HAS_EMPTY_ARRAY)
+        && !absorb_empty_array(&mut new_types[arrays_start..], options.overwrite_empty_array)
+    {
+        let kept_apart = new_types.len() > arrays_start;
         new_types.push(TAtomic::Array(TArray::Keyed(TKeyedArray {
-            known_items: None,
+            known_items: kept_apart.then(Default::default),
             parameters: None,
             non_empty: false,
             known_non_list: false,
@@ -408,6 +457,70 @@ pub fn combine(types: Vec<TAtomic>, codebase: &CodebaseMetadata, options: Combin
     new_types
 }
 
+/// Whether the other arrays take in `[]`. One without known keys only loses its non-empty flag:
+/// `array{}|non-empty-list<int>` is `list<int>`. One with known keys keeps `[]` apart, so `array{}|array{a: int}`
+/// stays a union and a read of `a` still warns. A sealed array that can be empty already holds it. Keyed arrays go
+/// first, since writes keep a list a list and would hide keys later written to `[]`.
+fn absorb_empty_array(arrays: &mut [TAtomic], overwrite_empty_array: bool) -> bool {
+    if overwrite_empty_array {
+        return !arrays.is_empty();
+    }
+
+    let has_keyed = arrays.iter().any(|atomic| matches!(atomic, TAtomic::Array(TArray::Keyed(_))));
+    if arrays.iter().any(|atomic| {
+        matches!(atomic, TAtomic::Array(array)
+            if array.is_sealed() && !array.is_non_empty() && array.get_minimum_size() == 0
+                && (!has_keyed || matches!(array, TArray::Keyed(_))))
+    }) {
+        return true;
+    }
+
+    let mut absorbed = false;
+    for atomic in arrays {
+        match atomic {
+            TAtomic::Array(TArray::Keyed(keyed)) if keyed.known_items.as_deref().is_none_or(BTreeMap::is_empty) => {
+                keyed.non_empty = false;
+                absorbed = true;
+            }
+            TAtomic::Array(TArray::List(list))
+                if !has_keyed && list.known_elements.as_deref().is_none_or(BTreeMap::is_empty) =>
+            {
+                list.non_empty = false;
+                list.known_count = None;
+                absorbed = true;
+            }
+            _ => {}
+        }
+    }
+
+    absorbed
+}
+
+/// The positions of the open arrays with only integer keys, when the union also has open arrays with only string
+/// keys and none with both: `array<int, A>|array<string, B>` is kept apart instead of merged into
+/// `array<int|string, A|B>`.
+fn split_int_keyed_arrays(types: &[TAtomic]) -> Option<Vec<usize>> {
+    let mut int_keyed = Vec::new();
+    let mut has_string_keyed = false;
+
+    for (index, atomic) in types.iter().enumerate() {
+        let TAtomic::Array(TArray::Keyed(TKeyedArray { parameters: Some((key, _)), known_items, .. })) = atomic else {
+            continue;
+        };
+
+        let known_keys = known_items.as_deref().map(BTreeMap::keys).into_iter().flatten();
+        if key.is_int() && known_keys.clone().all(ArrayKey::is_integer) {
+            int_keyed.push(index);
+        } else if key.is_any_string() && known_keys.clone().all(ArrayKey::is_string) {
+            has_string_keyed = true;
+        } else {
+            return None;
+        }
+    }
+
+    (has_string_keyed && !int_keyed.is_empty()).then_some(int_keyed)
+}
+
 fn finalize_sealed_arrays(arrays: &mut Vec<TArray>, codebase: &CodebaseMetadata) {
     if arrays.len() <= 1 {
         return;
@@ -479,7 +592,7 @@ fn scrape_type_properties(
     {
         if existing.constraint != parameter.constraint {
             existing.constraint =
-                Arc::new(combine_union_types(&existing.constraint, &parameter.constraint, codebase, options));
+                Arc::new(combine_union_types(&existing.constraint, &parameter.constraint, codebase, options.nested()));
         }
 
         return;
@@ -528,15 +641,13 @@ fn scrape_type_properties(
                 return;
             }
 
-            let has_non_truthy = combination.value_types.values().any(|v| !v.is_truthy())
-                || combination.literal_strings.iter().any(|s| s.is_empty() || s.as_bytes() == b"0");
+            let has_non_truthy = combination.value_types.values().any(|v| !v.is_truthy() && !v.is_never())
+                || combination.literal_strings.iter().any(|s| s.is_empty() || s.as_bytes() == b"0")
+                || combination.integers.iter().any(|integer| !TAtomic::Scalar(TScalar::Integer(*integer)).is_truthy())
+                || combination.literal_floats.iter().any(|float| float.0 == 0.0)
+                || has_array_or_derived_types(combination);
 
-            if has_non_truthy {
-                combination.flags.insert(CombinationFlags::GENERIC_MIXED);
-                return;
-            }
-
-            combination.flags.set_truthy_mixed(Some(true));
+            combination.flags.set_truthy_mixed(Some(!has_non_truthy));
         } else {
             combination.flags.set_truthy_mixed(Some(false));
         }
@@ -559,7 +670,12 @@ fn scrape_type_properties(
             }
 
             let has_non_falsy = combination.value_types.values().any(|v| !v.is_falsy())
-                || combination.literal_strings.iter().any(|s| !s.is_empty() && s.as_bytes() != b"0");
+                || combination.literal_strings.iter().any(|s| !s.is_empty() && s.as_bytes() != b"0")
+                || combination.integers.iter().any(|integer| !TAtomic::Scalar(TScalar::Integer(*integer)).is_falsy())
+                || combination.literal_floats.iter().any(|float| float.0 != 0.0)
+                || !combination.enum_names.is_empty()
+                || !combination.object_type_params.is_empty()
+                || has_array_or_derived_types(combination);
 
             if has_non_falsy {
                 combination.flags.insert(CombinationFlags::GENERIC_MIXED);
@@ -571,7 +687,7 @@ fn scrape_type_properties(
             combination.flags.set_falsy_mixed(Some(false));
         }
 
-        if mixed.is_non_null() {
+        if mixed.is_non_null() || mixed.is_truthy() {
             if combination.flags.contains(CombinationFlags::GENERIC_MIXED) {
                 return;
             }
@@ -615,6 +731,11 @@ fn scrape_type_properties(
         if !atomic.is_truthy() {
             combination.flags.set_truthy_mixed(Some(false));
             combination.flags.insert(CombinationFlags::GENERIC_MIXED);
+            if matches!(atomic, TAtomic::Null) {
+                combination.flags.set_nonnull_mixed(Some(false));
+            } else if combination.flags.nonnull_mixed().is_none() {
+                combination.flags.set_nonnull_mixed(Some(true));
+            }
         }
 
         return;
@@ -662,7 +783,7 @@ fn scrape_type_properties(
     }
 
     if let TAtomic::Array(array) = atomic {
-        if options.overwrite_empty_array && array.is_empty() {
+        if array.is_empty() && (options.overwrite_empty_array || !options.fold_empty_array) {
             combination.flags.insert(CombinationFlags::HAS_EMPTY_ARRAY);
 
             return;
@@ -714,7 +835,12 @@ fn scrape_type_properties(
                             let new_entry = if let Some((existing_optional, existing_type)) = existing_entry {
                                 (
                                     *existing_optional || candidate_optional,
-                                    combine_union_types(existing_type, &candidate_element_type, codebase, options),
+                                    combine_union_types(
+                                        existing_type,
+                                        &candidate_element_type,
+                                        codebase,
+                                        options.nested(),
+                                    ),
                                 )
                             } else {
                                 (
@@ -725,7 +851,7 @@ fn scrape_type_properties(
                                                 existing_value_parameter,
                                                 &candidate_element_type,
                                                 codebase,
-                                                options,
+                                                options.nested(),
                                             );
 
                                             if !candidate_optional {
@@ -760,8 +886,12 @@ fn scrape_type_properties(
                         } else {
                             for (_, entry_type) in combination.list_array_entries.values() {
                                 if let Some(ref mut existing_value_param) = combination.list_array_parameter {
-                                    *existing_value_param =
-                                        combine_union_types(existing_value_param, entry_type, codebase, options);
+                                    *existing_value_param = combine_union_types(
+                                        existing_value_param,
+                                        entry_type,
+                                        codebase,
+                                        options.nested(),
+                                    );
                                 }
                             }
 
@@ -771,7 +901,7 @@ fn scrape_type_properties(
 
                     combination.list_array_parameter =
                         if let Some(existing_type) = combination.list_array_parameter.as_ref() {
-                            Some(combine_union_types(existing_type, &element_type, codebase, options))
+                            Some(combine_union_types(existing_type, &element_type, codebase, options.nested()))
                         } else {
                             Some((*element_type).clone())
                         };
@@ -832,7 +962,8 @@ fn scrape_type_properties(
                                     if union_comparator::can_expression_types_be_identical(
                                         codebase, &key_type, key_param, false, false,
                                     ) {
-                                        *entry_type = combine_union_types(entry_type, value_param, codebase, options);
+                                        *entry_type =
+                                            combine_union_types(entry_type, value_param, codebase, options.nested());
                                     }
                                 }
                             }
@@ -840,7 +971,8 @@ fn scrape_type_properties(
                             let frozen = TArray::Keyed(TKeyedArray {
                                 known_items: Some(frozen_entries.into()),
                                 parameters: None,
-                                non_empty: combination.flags.contains(CombinationFlags::KEYED_ARRAY_SOMETIMES_FILLED),
+                                non_empty: combination.flags.contains(CombinationFlags::KEYED_ARRAY_SOMETIMES_FILLED)
+                                    && combination.flags.contains(CombinationFlags::KEYED_ARRAY_ALWAYS_FILLED),
                                 known_non_list: combination
                                     .flags
                                     .contains(CombinationFlags::KEYED_ARRAY_KNOWN_NON_LIST),
@@ -868,7 +1000,8 @@ fn scrape_type_properties(
                             let frozen = TArray::Keyed(TKeyedArray {
                                 known_items: Some(std::mem::take(&mut combination.keyed_array_entries).into()),
                                 parameters: None,
-                                non_empty: combination.flags.contains(CombinationFlags::KEYED_ARRAY_SOMETIMES_FILLED),
+                                non_empty: combination.flags.contains(CombinationFlags::KEYED_ARRAY_SOMETIMES_FILLED)
+                                    && combination.flags.contains(CombinationFlags::KEYED_ARRAY_ALWAYS_FILLED),
                                 known_non_list: combination
                                     .flags
                                     .contains(CombinationFlags::KEYED_ARRAY_KNOWN_NON_LIST),
@@ -908,9 +1041,10 @@ fn scrape_type_properties(
                                 *is_optional = true;
                             }
 
-                            had_previous_keyed_array = false;
-                            combination.flags.remove(CombinationFlags::HAS_KEYED_ARRAY);
-                            combination.flags.remove(CombinationFlags::KEYED_ARRAY_KNOWN_NON_LIST);
+                            if !had_previous_keyed_array {
+                                combination.flags.remove(CombinationFlags::HAS_KEYED_ARRAY);
+                                combination.flags.remove(CombinationFlags::KEYED_ARRAY_KNOWN_NON_LIST);
+                            }
 
                             continue;
                         }
@@ -943,24 +1077,51 @@ fn scrape_type_properties(
                                     *eu = true;
                                 }
                                 if &candidate_item_type != existing_type {
-                                    *existing_type =
-                                        combine_union_types(existing_type, &candidate_item_type, codebase, options);
+                                    *existing_type = combine_union_types(
+                                        existing_type,
+                                        &candidate_item_type,
+                                        codebase,
+                                        options.nested(),
+                                    );
                                 }
                             } else {
                                 let new_item_value_type =
                                     if let Some((ref mut existing_key_param, ref mut existing_value_param)) =
                                         combination.keyed_array_parameters
                                     {
-                                        adjust_keyed_array_parameters(
-                                            existing_value_param,
-                                            &candidate_item_type,
+                                        let earlier_may_hold_key = union_comparator::can_expression_types_be_identical(
                                             codebase,
-                                            options,
-                                            &candidate_item_name,
+                                            &TUnion::from_atomic(candidate_item_name.to_atomic()),
                                             existing_key_param,
+                                            false,
+                                            false,
                                         );
 
-                                        continue;
+                                        let item_type = if earlier_may_hold_key {
+                                            combine_union_types(
+                                                existing_value_param,
+                                                &candidate_item_type,
+                                                codebase,
+                                                options.nested(),
+                                            )
+                                        } else {
+                                            candidate_item_type
+                                        };
+
+                                        if &item_type == existing_value_param {
+                                            adjust_keyed_array_parameters(
+                                                existing_value_param,
+                                                &item_type,
+                                                codebase,
+                                                options,
+                                                &candidate_item_name,
+                                                existing_key_param,
+                                            );
+
+                                            continue;
+                                        }
+
+                                        (true, item_type)
                                     } else {
                                         (has_existing_entries || cu, candidate_item_type)
                                     };
@@ -971,7 +1132,7 @@ fn scrape_type_properties(
                             possibly_undefined_entries.remove(&candidate_item_name);
                         }
 
-                        if !has_defined_keys {
+                        if !has_defined_keys && !non_empty {
                             combination.flags.remove(CombinationFlags::KEYED_ARRAY_ALWAYS_FILLED);
                         }
 
@@ -990,7 +1151,8 @@ fn scrape_type_properties(
                                         false,
                                     )
                                 {
-                                    *entry_type = combine_union_types(entry_type, value_param, codebase, options);
+                                    *entry_type =
+                                        combine_union_types(entry_type, value_param, codebase, options.nested());
                                 }
                             }
                         }
@@ -1027,8 +1189,8 @@ fn scrape_type_properties(
                         (Some(existing_types), None) => Some(existing_types.clone()),
                         (None, Some(params)) => Some(((*params.0).clone(), (*params.1).clone())),
                         (Some(existing_types), Some(params)) => Some((
-                            combine_union_types(&existing_types.0, &params.0, codebase, options),
-                            combine_union_types(&existing_types.1, &params.1, codebase, options),
+                            combine_union_types(&existing_types.0, &params.0, codebase, options.nested()),
+                            combine_union_types(&existing_types.1, &params.1, codebase, options.nested()),
                         )),
                     };
                 }
@@ -1077,7 +1239,7 @@ fn scrape_type_properties(
                             existing_type_param,
                             type_param,
                             codebase,
-                            options,
+                            options.nested(),
                         ));
                     }
                 }
@@ -1270,9 +1432,11 @@ fn scrape_type_properties(
         } else if let Some(atom) = string_scalar.get_known_literal_atom() {
             // Check threshold before adding literal string
             if combination.literal_strings.len() >= options.string_combination_threshold as usize {
-                // Exceeded threshold - generalize to base string type
-                combination.literal_strings.clear();
-                combination.value_types.insert(*ATOM_STRING, TAtomic::Scalar(TScalar::string()));
+                let general =
+                    combination.literal_strings.drain().fold(string_scalar.without_literal(), |general, literal| {
+                        combine_string_scalars(&general, TString::known_literal(literal).without_literal())
+                    });
+                combination.value_types.insert(*ATOM_STRING, TAtomic::Scalar(TScalar::String(general)));
             } else {
                 combination.literal_strings.insert(atom);
             }
@@ -1322,29 +1486,34 @@ fn scrape_type_properties(
     }
 
     if let TAtomic::Scalar(TScalar::Float(float_scalar)) = &atomic {
-        if let Some(stored) = combination.value_types.get(&*ATOM_FLOAT) {
-            if matches!(stored, TAtomic::Scalar(TScalar::Float(TFloat::Float))) {
-                return;
-            }
-
-            if matches!(float_scalar, TFloat::Float) {
-                combination.literal_floats.clear();
-                combination.value_types.insert(*ATOM_FLOAT, atomic);
-            }
+        if matches!(float_scalar, TFloat::PositiveInfinite | TFloat::NegativeInfinite | TFloat::Nan) {
+            combination.value_types.insert(atomic.get_id(), atomic);
 
             return;
         }
 
-        if let TFloat::Literal(literal_value) = float_scalar {
-            if combination.literal_floats.len() >= options.string_combination_threshold as usize {
+        match combination.value_types.get(&*ATOM_FLOAT) {
+            Some(TAtomic::Scalar(TScalar::Float(TFloat::Float))) => {}
+            Some(TAtomic::Scalar(TScalar::Float(stored))) if stored.contains(*float_scalar) => {}
+            Some(_) => {
                 combination.literal_floats.clear();
                 combination.value_types.insert(*ATOM_FLOAT, TAtomic::Scalar(TScalar::float()));
-                return;
             }
-            combination.literal_floats.push(*literal_value);
-        } else {
-            combination.literal_floats.clear();
-            combination.value_types.insert(*ATOM_FLOAT, atomic);
+            None => match float_scalar {
+                TFloat::Literal(literal_value) => {
+                    if combination.literal_floats.len() >= options.string_combination_threshold as usize {
+                        combination.literal_floats.clear();
+                        combination.value_types.insert(*ATOM_FLOAT, TAtomic::Scalar(TScalar::float()));
+                    } else {
+                        combination.literal_floats.push(*literal_value);
+                    }
+                }
+                TFloat::Float | TFloat::Finite | TFloat::UnspecifiedLiteral => {
+                    combination.literal_floats.clear();
+                    combination.value_types.insert(*ATOM_FLOAT, atomic);
+                }
+                TFloat::PositiveInfinite | TFloat::NegativeInfinite | TFloat::Nan => {}
+            },
         }
 
         return;
@@ -1506,7 +1675,7 @@ fn widen_known_items_with_params(
                 continue;
             }
 
-            *entry_type = combine_union_types(entry_type, value_param, codebase, options);
+            *entry_type = combine_union_types(entry_type, value_param, codebase, options.nested());
         }
     }
 
@@ -1521,9 +1690,9 @@ fn adjust_keyed_array_parameters(
     key: &ArrayKey,
     existing_key_param: &mut TUnion,
 ) {
-    *existing_value_param = combine_union_types(existing_value_param, entry_type, codebase, options);
+    *existing_value_param = combine_union_types(existing_value_param, entry_type, codebase, options.nested());
     let new_key_type = key.to_union();
-    *existing_key_param = combine_union_types(existing_key_param, &new_key_type, codebase, options);
+    *existing_key_param = combine_union_types(existing_key_param, &new_key_type, codebase, options.nested());
 }
 
 fn flush_sealed_keyed_arrays_into_combination(
@@ -1541,6 +1710,9 @@ fn flush_sealed_keyed_arrays_into_combination(
             continue;
         };
 
+        let has_existing_entries = any_keyed
+            || !combination.keyed_array_entries.is_empty()
+            || combination.flags.contains(CombinationFlags::HAS_KEYED_ARRAY);
         any_keyed = true;
         let TKeyedArray { known_items, parameters, non_empty, known_non_list } = keyed;
 
@@ -1556,6 +1728,12 @@ fn flush_sealed_keyed_arrays_into_combination(
 
         if let Some(known_items) = known_items {
             let known_items = Arc::unwrap_or_clone(known_items);
+            for (entry_name, (entry_optional, _)) in &mut combination.keyed_array_entries {
+                if !known_items.contains_key(entry_name) {
+                    *entry_optional = true;
+                }
+            }
+
             for (candidate_item_name, (candidate_optional, candidate_item_type)) in known_items {
                 if let Some((existing_optional, existing_type)) =
                     combination.keyed_array_entries.get_mut(&candidate_item_name)
@@ -1564,7 +1742,8 @@ fn flush_sealed_keyed_arrays_into_combination(
                         *existing_optional = true;
                     }
                     if &candidate_item_type != existing_type {
-                        *existing_type = combine_union_types(existing_type, &candidate_item_type, codebase, options);
+                        *existing_type =
+                            combine_union_types(existing_type, &candidate_item_type, codebase, options.nested());
                     }
                 } else {
                     let inserted = if let Some((ref mut existing_key_param, ref mut existing_value_param)) =
@@ -1580,7 +1759,7 @@ fn flush_sealed_keyed_arrays_into_combination(
                         );
                         None
                     } else {
-                        Some((true, candidate_item_type.clone()))
+                        Some((has_existing_entries || candidate_optional, candidate_item_type.clone()))
                     };
 
                     if let Some(entry) = inserted {
@@ -1595,8 +1774,8 @@ fn flush_sealed_keyed_arrays_into_combination(
             (Some(existing_types), None) => Some(existing_types),
             (None, Some(params)) => Some(((*params.0).clone(), (*params.1).clone())),
             (Some(existing_types), Some(params)) => Some((
-                combine_union_types(&existing_types.0, &params.0, codebase, options),
-                combine_union_types(&existing_types.1, &params.1, codebase, options),
+                combine_union_types(&existing_types.0, &params.0, codebase, options.nested()),
+                combine_union_types(&existing_types.1, &params.1, codebase, options.nested()),
             )),
         };
     }
@@ -1609,6 +1788,17 @@ fn flush_sealed_keyed_arrays_into_combination(
 }
 
 const COMBINER_KEY_STACK_BUF: usize = 256;
+
+fn has_array_or_derived_types(combination: &TypeCombination) -> bool {
+    combination.flags.contains(CombinationFlags::HAS_EMPTY_ARRAY)
+        || combination.flags.contains(CombinationFlags::HAS_KEYED_ARRAY)
+        || !combination.keyed_array_entries.is_empty()
+        || !combination.list_array_entries.is_empty()
+        || combination.keyed_array_parameters.is_some()
+        || combination.list_array_parameter.is_some()
+        || !combination.sealed_arrays.is_empty()
+        || !combination.derived_types.is_empty()
+}
 
 fn get_combiner_key(name: Word, type_params: &[TUnion], codebase: &CodebaseMetadata) -> Word {
     let covariants = if let Some(class_like_metadata) = codebase.get_class_like(name.as_bytes()) {
@@ -1677,6 +1867,19 @@ fn get_combiner_key(name: Word, type_params: &[TUnion], codebase: &CodebaseMetad
 }
 
 fn combine_string_scalars(s1: &TString, s2: TString) -> TString {
+    let casing_of = |string: &TString| match &string.literal {
+        Some(TStringLiteral::Value(value)) if !value.as_bytes().iter().any(u8::is_ascii_alphabetic) => None,
+        _ => Some(string.casing),
+    };
+
+    let casing = match (casing_of(s1), casing_of(&s2)) {
+        (Some(TStringCasing::Lowercase) | None, Some(TStringCasing::Lowercase))
+        | (Some(TStringCasing::Lowercase), None) => TStringCasing::Lowercase,
+        (Some(TStringCasing::Uppercase) | None, Some(TStringCasing::Uppercase))
+        | (Some(TStringCasing::Uppercase), None) => TStringCasing::Uppercase,
+        _ => TStringCasing::Unspecified,
+    };
+
     TString {
         literal: match (&s1.literal, s2.literal) {
             (Some(TStringLiteral::Value(v1)), Some(TStringLiteral::Value(v2))) => {
@@ -1695,11 +1898,7 @@ fn combine_string_scalars(s1: &TString, s2: TString) -> TString {
         is_truthy: s1.is_truthy && s2.is_truthy,
         is_non_empty: s1.is_non_empty && s2.is_non_empty,
         is_callable: s1.is_callable && s2.is_callable,
-        casing: match (s1.casing, s2.casing) {
-            (TStringCasing::Lowercase, TStringCasing::Lowercase) => TStringCasing::Lowercase,
-            (TStringCasing::Uppercase, TStringCasing::Uppercase) => TStringCasing::Uppercase,
-            _ => TStringCasing::Unspecified,
-        },
+        casing,
     }
 }
 
@@ -1971,10 +2170,7 @@ mod tests {
                 let mut combination = TypeCombination::new();
                 scrape_type_properties(shape.clone(), &mut combination, &codebase, options);
                 assert_eq!(combination.keyed_array_entries, items);
-                assert_eq!(
-                    combination.flags.contains(CombinationFlags::KEYED_ARRAY_ALWAYS_FILLED),
-                    non_empty && !optional
-                );
+                assert_eq!(combination.flags.contains(CombinationFlags::KEYED_ARRAY_ALWAYS_FILLED), non_empty);
                 assert_eq!(combination.flags.contains(CombinationFlags::KEYED_ARRAY_SOMETIMES_FILLED), non_empty);
                 assert!(combination.flags.contains(CombinationFlags::KEYED_ARRAY_KNOWN_NON_LIST));
 
@@ -1986,10 +2182,8 @@ mod tests {
                     options,
                 );
                 scrape_type_properties(shape, &mut combination, &codebase, options);
-                assert_eq!(
-                    combination.keyed_array_entries,
-                    items.into_iter().map(|(key, (_, value))| (key, (true, value))).collect()
-                );
+                assert_eq!(combination.keyed_array_entries, items);
+                assert!(combination.flags.contains(CombinationFlags::HAS_EMPTY_ARRAY));
             }
         }
     }

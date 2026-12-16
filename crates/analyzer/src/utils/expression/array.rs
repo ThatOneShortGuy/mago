@@ -2,6 +2,7 @@
 
 use mago_allocator::Arena;
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use mago_word::Word;
 use mago_word::word;
@@ -18,11 +19,13 @@ use mago_codex::ttype::add_union_type_preserving_array_shapes;
 use mago_codex::ttype::atomic::TAtomic;
 use mago_codex::ttype::atomic::array::TArray;
 use mago_codex::ttype::atomic::array::key::ArrayKey;
+use mago_codex::ttype::atomic::array::keyed::TKeyedArray;
 use mago_codex::ttype::atomic::array::list::TList;
 use mago_codex::ttype::atomic::derived::TDerived;
 use mago_codex::ttype::atomic::object::TObject;
 use mago_codex::ttype::atomic::object::named::TNamedObject;
 use mago_codex::ttype::atomic::scalar::TScalar;
+use mago_codex::ttype::atomic::scalar::class_like_string::TClassLikeString;
 use mago_codex::ttype::atomic::scalar::int::TInteger;
 use mago_codex::ttype::atomic::scalar::string::TStringLiteral;
 use mago_codex::ttype::combiner::CombinerOptions;
@@ -31,6 +34,7 @@ use mago_codex::ttype::comparator::union_comparator::is_contained_by;
 use mago_codex::ttype::expander::StaticClassType;
 use mago_codex::ttype::expander::TypeExpansionOptions;
 use mago_codex::ttype::expander::expand_union;
+use mago_codex::ttype::get_array_parameters;
 use mago_codex::ttype::get_arraykey;
 use mago_codex::ttype::get_int;
 use mago_codex::ttype::get_mixed;
@@ -46,6 +50,7 @@ use mago_codex::ttype::intersect_read_types;
 use mago_codex::ttype::template::TemplateResult;
 use mago_codex::ttype::template::inferred_type_replacer;
 use mago_codex::ttype::union::TUnion;
+use mago_codex::ttype::wrap_atomic;
 use mago_reporting::Annotation;
 use mago_reporting::Issue;
 use mago_span::HasSpan;
@@ -129,6 +134,27 @@ impl<'ast, 'arena> From<&'ast ArrayAppend<'arena>> for ArrayTarget<'ast, 'arena>
     }
 }
 
+/// The index PHP uses on an array or a string for a float: the int `(int)` gives (`1.5` is `1`, `INF` is `0`).
+pub(crate) fn with_float_keys_as_ints(index_type: &TUnion) -> Cow<'_, TUnion> {
+    if !index_type.types.iter().any(|atomic| matches!(atomic, TAtomic::Scalar(TScalar::Float(_)))) {
+        return Cow::Borrowed(index_type);
+    }
+
+    let mut atomics: Vec<TAtomic> = Vec::with_capacity(index_type.types.len());
+    for atomic in index_type.types.iter() {
+        let atomic = match atomic {
+            TAtomic::Scalar(TScalar::Float(float)) => TAtomic::Scalar(TScalar::Integer(float.to_int())),
+            _ => atomic.clone(),
+        };
+
+        if !atomics.contains(&atomic) {
+            atomics.push(atomic);
+        }
+    }
+
+    Cow::Owned(index_type.clone_with_types(atomics))
+}
+
 pub(crate) fn get_array_target_type_given_index<'ctx, A>(
     context: &mut Context<'ctx, '_, A>,
     block_context: &BlockContext<'ctx>,
@@ -153,10 +179,48 @@ where
     };
 
     if array_like_type.is_never() || index_type.is_never() {
-        return get_never();
+        let mut never = get_never();
+        if array_like_type.possibly_undefined() {
+            never.set_possibly_undefined(true, None);
+        }
+
+        return never;
     }
 
-    if index_type.is_null() && !index_type.is_keyed_array() {
+    let iterable_parts;
+    let array_like_type = if array_like_type.types.iter().any(|atomic| matches!(atomic, TAtomic::Iterable(_))) {
+        iterable_parts = TUnion::from_vec(
+            array_like_type
+                .types
+                .iter()
+                .flat_map(|atomic| match atomic {
+                    TAtomic::Iterable(iterable) => {
+                        let key_type = iterable.get_key_type().clone();
+                        let value_type = iterable.get_value_type().clone();
+
+                        vec![
+                            TAtomic::Array(TArray::Keyed(TKeyedArray::new_with_parameters(
+                                Arc::new(key_type.clone()),
+                                Arc::new(value_type.clone()),
+                            ))),
+                            TAtomic::Object(TObject::Named(
+                                TNamedObject::new(word("Traversable"))
+                                    .with_type_parameters(Some(vec![key_type, value_type])),
+                            )),
+                        ]
+                    }
+                    other => vec![other.clone()],
+                })
+                .collect(),
+        );
+
+        &iterable_parts
+    } else {
+        array_like_type
+    };
+
+    let only_objects = array_like_type.types.iter().all(TAtomic::is_object_type);
+    if index_type.is_null() && !index_type.is_keyed_array() && !only_objects {
         context.collector.report_with_code(
             IssueCode::NullArrayIndex,
             Issue::error(format!(
@@ -174,7 +238,7 @@ where
         );
     }
 
-    if index_type.is_nullable() && !index_type.ignore_nullable_issues() {
+    if index_type.is_nullable() && !index_type.ignore_nullable_issues() && !only_objects {
         context.collector.report_with_code(
             IssueCode::PossiblyNullArrayIndex,
             Issue::warning(format!(
@@ -191,9 +255,32 @@ where
         );
     }
 
+    if !in_assignment
+        && index_type.is_falsable()
+        && !index_type.is_false()
+        && !index_type.ignore_falsable_issues()
+        && array_like_type.types.iter().all(TAtomic::is_array)
+    {
+        context.collector.report_with_code(
+            IssueCode::PossiblyFalseArrayIndex,
+            Issue::warning(format!(
+                "Possibly using `false` as an array index to access element{}.",
+                match extended_var_id {
+                    Some(var) => format!(" of variable {var}"),
+                    None => String::new(),
+                }
+            ))
+            .with_annotation(Annotation::primary(access_index_span).with_message("Index might be `false` here."))
+            .with_note("PHP uses `false` as the key `0`, which is rarely the element meant.")
+            .with_help("Check the index against `false` before using it, for example after `array_search()`."),
+        );
+    }
+
     let mut array_atomic_types = array_like_type.types.iter().collect::<Vec<_>>();
 
     let mut value_type = None;
+    let short_circuit_null =
+        is_array_like_nullsafe && array_like_type.has_nullsafe_null() && !array_like_type.is_null();
     let preserve_array_shapes = block_context.flags.inside_reference()
         || block_context.flags.inside_variable_reference()
         || (block_context.flags.inside_loop()
@@ -203,6 +290,9 @@ where
                     .get(&variable_id)
                     .is_some_and(|referenced| *referenced != variable_id && var_has_root(*referenced, variable_id))
             }));
+    let object_index_type = index_type;
+    let array_index_type = with_float_keys_as_ints(index_type);
+    let index_type = array_index_type.as_ref();
     let mut expected_index_types = vec![];
     let mut has_union_key_mismatch = false; // Track if we're in a union where key exists in some but not all variants
     let mut reported_undefined_key = false;
@@ -263,13 +353,24 @@ where
                 accumulate_value_type(&mut value_type, new_type, context.codebase, preserve_array_shapes);
             }
             TAtomic::Scalar(TScalar::String(_)) => {
-                let new_type = handle_array_access_on_string(
+                let mut new_type = handle_array_access_on_string(
                     context,
                     atomic_var_type.clone(),
                     index_type,
                     &mut has_valid_expected_index,
                     &mut expected_index_types,
                 );
+
+                if block_context.flags.inside_isset()
+                    && index_type.types.iter().all(|index| {
+                        index.get_literal_string_value().is_some_and(|value| {
+                            std::str::from_utf8(value).ok().and_then(|v| v.parse::<i64>().ok()).is_none()
+                        })
+                    })
+                {
+                    new_type = get_null();
+                    new_type.set_possibly_undefined(true, None);
+                }
 
                 accumulate_value_type(&mut value_type, new_type, context.codebase, preserve_array_shapes);
             }
@@ -288,7 +389,8 @@ where
                 has_valid_expected_index = true;
             }
             TAtomic::Null | TAtomic::Void => {
-                if !array_like_type.ignore_nullable_issues()
+                if !short_circuit_null
+                    && (!array_like_type.ignore_nullable_issues() || block_context.flags.inside_isset())
                     && (!in_assignment || block_context.flags.inside_reference())
                 {
                     value_type = Some(add_optional_union_type(get_null(), value_type.as_ref(), context.codebase));
@@ -380,7 +482,7 @@ where
                     context,
                     access_span,
                     atomic_var_type,
-                    index_type,
+                    object_index_type,
                     &mut has_valid_expected_index,
                     &mut expected_index_types,
                     assign_value_type,
@@ -434,6 +536,14 @@ where
                                 .with_help("Ensure the variable holds an array before accessing it."),
                         );
                     }
+                } else if block_context.flags.inside_isset()
+                    && !in_assignment
+                    && matches!(
+                        atomic_var_type,
+                        TAtomic::Scalar(TScalar::Integer(_) | TScalar::Float(_) | TScalar::Bool(_))
+                    )
+                {
+                    value_type = Some(add_optional_union_type(get_null(), value_type.as_ref(), context.codebase));
                 }
 
                 has_valid_expected_index = true;
@@ -442,9 +552,11 @@ where
     }
 
     if in_assignment
-        && index_type.is_mixed()
+        && index_type.types.iter().all(|atomic| matches!(atomic, TAtomic::Mixed(_)) || atomic.is_templated_as_mixed())
+        && !index_type.types.is_empty()
         && has_valid_expected_index
         && (array_like_type.has_array() || array_like_type.is_null() || array_like_type.is_mixed())
+        && !index_type.types.iter().all(|atomic| is_key_template_of(atomic, array_like_type, context.codebase))
     {
         let index_type_str = index_type.get_id();
         let array_like_type_str = array_like_type.get_id();
@@ -529,7 +641,7 @@ where
                     "Check the array's definition (e.g., in a docblock) to see what key type it expects. It might expect only `int` keys for a list, or specific `string` keys for a shape."
                 ),
             );
-        } else {
+        } else if !(block_context.flags.inside_isset() && array_like_type.is_string() && index_type.is_string()) {
             let note_text = if expected_index_types_str.len() == 1 {
                 format!("The only valid index type for `{array_like_type_str}` is {expected_types_list}.")
             } else {
@@ -570,7 +682,11 @@ where
             }
 
             if is_array_like_nullsafe {
+                let value_can_be_null = value_type.can_be_null();
                 value_type = value_type.as_nullable();
+                if short_circuit_null && !value_can_be_null {
+                    value_type.set_nullsafe_null(true);
+                }
             }
 
             // Report warning for possibly undefined array keys when accessing union types
@@ -637,6 +753,50 @@ fn can_throw_as_offset(index_type: &TUnion) -> bool {
         .any(|atomic| matches!(atomic, TAtomic::Array(_) | TAtomic::Object(_) | TAtomic::Iterable(_)))
 }
 
+fn with_integer_string_keys(index_type: &TUnion) -> Cow<'_, TUnion> {
+    let is_integer_string_key = |atomic: &TAtomic| {
+        matches!(atomic, TAtomic::Scalar(TScalar::String(_)))
+            && matches!(atomic.to_array_key(), Some(ArrayKey::Integer(_)))
+    };
+
+    if !index_type.types.iter().any(is_integer_string_key) {
+        return Cow::Borrowed(index_type);
+    }
+
+    Cow::Owned(
+        index_type.clone_with_types(
+            index_type
+                .types
+                .iter()
+                .map(|atomic| match atomic.to_array_key() {
+                    Some(ArrayKey::Integer(value)) if is_integer_string_key(atomic) => {
+                        TAtomic::Scalar(TScalar::literal_int(value))
+                    }
+                    _ => atomic.clone(),
+                })
+                .collect(),
+        ),
+    )
+}
+
+fn is_key_type_reachable_by_index<A>(context: &Context<'_, '_, A>, key_type: &TUnion, index_type: &TUnion) -> bool
+where
+    A: Arena,
+{
+    index_type.types.iter().any(TAtomic::is_mixed)
+        || key_type.types.iter().any(|key_atomic| {
+            is_contained_by(
+                context.codebase,
+                &wrap_atomic(key_atomic.clone()),
+                index_type,
+                true,
+                false,
+                false,
+                &mut ComparisonResult::new(),
+            )
+        })
+}
+
 pub(crate) fn handle_array_access_on_list<'ctx, A>(
     context: &mut Context<'ctx, '_, A>,
     block_context: &BlockContext<'ctx>,
@@ -658,6 +818,8 @@ where
         get_int()
     };
 
+    let dim_type = &*with_integer_string_keys(dim_type);
+
     let mut union_comparison_result = ComparisonResult::new();
     let index_type_contained_by_expected = is_contained_by(
         context.codebase,
@@ -675,15 +837,7 @@ where
     let expected_contained_by_index = !index_type_contained_by_expected
         && !expected_key_type.is_never()
         && !can_throw_as_offset(dim_type)
-        && is_contained_by(
-            context.codebase,
-            &expected_key_type,
-            dim_type,
-            true,
-            false,
-            false,
-            &mut ComparisonResult::new(),
-        );
+        && is_key_type_reachable_by_index(context, &expected_key_type, dim_type);
 
     if index_type_contained_by_expected || expected_contained_by_index {
         *has_valid_expected_index = true;
@@ -749,19 +903,19 @@ where
                         IssueCode::UndefinedIntArrayIndex,
                         Issue::error(format!(
                             "Undefined list index `{}` accessed on `{}`.",
-                            index,
+                            val,
                             list.get_id()
                         ))
                         .with_annotation(
                             Annotation::primary(span)
-                                .with_message(format!("Key `{index}` does not exist."))
+                                .with_message(format!("Key `{val}` does not exist."))
                         )
                         .with_note(
                             "The analysis determined that this integer index is outside the defined bounds or known keys of the list."
                         )
                         .with_help(
                             format!(
-                                "Ensure the index `{index}` exists before accessing it, or adjust the list access logic."
+                                "Ensure the index `{val}` exists before accessing it, or adjust the list access logic."
                             )
                         ),
                     );
@@ -942,8 +1096,11 @@ where
         *has_valid_expected_index = true;
         *has_matching_array_key = true;
 
+        let only_possible_key = keyed_array.non_empty
+            && keyed_array.parameters.is_none()
+            && known_items.iter().all(|(key, (_, value))| *key == array_key || value.is_never());
         let mut expression_type = actual_value;
-        if actual_possibly_undefined {
+        if actual_possibly_undefined && !only_possible_key {
             *has_possibly_undefined = true;
             expression_type.set_possibly_undefined(true, None);
             let suppress_for_generic = context.settings.allow_possibly_undefined_array_keys && has_value_parameter;
@@ -1028,6 +1185,8 @@ where
         Cow::Owned(get_never())
     };
 
+    let index_type = &*with_integer_string_keys(index_type);
+
     let mut union_comparison_result = ComparisonResult::new();
     let index_type_contained_by_expected =
         is_contained_by(context.codebase, index_type, &key_parameter, true, false, false, &mut union_comparison_result);
@@ -1042,15 +1201,7 @@ where
     let expected_contained_by_index = !index_type_contained_by_expected
         && !key_parameter.is_never()
         && !can_throw_as_offset(index_type)
-        && is_contained_by(
-            context.codebase,
-            &key_parameter,
-            index_type,
-            true,
-            false,
-            false,
-            &mut ComparisonResult::new(),
-        );
+        && is_key_type_reachable_by_index(context, &key_parameter, &without_late_static_class_strings(index_type));
 
     if index_type_contained_by_expected || expected_contained_by_index {
         *has_valid_expected_index = true;
@@ -1115,7 +1266,10 @@ where
 
                 if key_exists_in_other_variant {
                     *has_possibly_undefined = true;
-                    if !key_may_exist_in_generic_params {
+                    if !key_may_exist_in_generic_params
+                        || context.settings.strict_array_index_existence
+                        || !context.settings.allow_possibly_undefined_array_keys
+                    {
                         *key_in_other_variant = true;
                     }
                 } else {
@@ -1234,7 +1388,8 @@ where
         let possible_keys: Vec<ArrayKey> = index_type.types.iter().filter_map(TAtomic::to_array_key).collect();
 
         let mut key_possibly_missing = false;
-        if !possible_keys.is_empty() && possible_keys.len() == index_type.types.len() {
+        let all_keys_known = !possible_keys.is_empty() && possible_keys.len() == index_type.types.len();
+        if all_keys_known {
             for key in &possible_keys {
                 if let Some((optional, known_item)) = known_items.get(key) {
                     key_possibly_missing |= *optional;
@@ -1250,7 +1405,24 @@ where
                 }
             }
         } else {
-            for (_, known_item) in known_items.values() {
+            let index_may_be_int = index_type.types.iter().any(|atomic| {
+                atomic.is_int() || atomic.is_array_key() || atomic.is_mixed() || atomic.is_generic_parameter()
+            });
+            let index_may_be_string = index_type.types.iter().any(|atomic| {
+                atomic.is_any_string() || atomic.is_array_key() || atomic.is_mixed() || atomic.is_generic_parameter()
+            });
+
+            for (key, (_, known_item)) in known_items.iter() {
+                let key_is_reachable = match key {
+                    ArrayKey::Integer(_) => index_may_be_int || index_may_be_string,
+                    ArrayKey::String(_) => index_may_be_string,
+                    ArrayKey::ClassLikeConstant { .. } => true,
+                };
+
+                if !key_is_reachable {
+                    continue;
+                }
+
                 value_parameter = Cow::Owned(add_array_access_union_type(
                     value_parameter.into_owned(),
                     known_item,
@@ -1275,9 +1447,15 @@ where
             *has_valid_expected_index = true;
         }
 
-        *has_possibly_undefined = true;
+        if key_possibly_missing || !all_keys_known {
+            *has_possibly_undefined = true;
+        }
 
-        if (context.settings.strict_array_index_existence || (key_possibly_missing && !has_value_parameter))
+        if ((context.settings.strict_array_index_existence && (key_possibly_missing || !all_keys_known))
+            || (key_possibly_missing
+                && (!has_value_parameter
+                    || (!context.settings.allow_possibly_undefined_array_keys
+                        && index_type.get_single_array_key().is_some()))))
             && !in_assignment
             && !block_context.flags.inside_isset()
             && !block_context.flags.inside_unset()
@@ -1649,15 +1827,21 @@ where
     A: Arena,
 {
     let mut non_empty = false;
+    let mut is_literal = false;
 
     let valid_index_type = if let TAtomic::Scalar(TScalar::String(scalar_string)) = string {
         non_empty = scalar_string.is_non_empty();
 
         if let Some(TStringLiteral::Value(val)) = scalar_string.literal {
+            is_literal = true;
+
             if val.is_empty() {
                 get_never()
             } else {
-                TUnion::from_atomic(TAtomic::Scalar(TScalar::Integer(TInteger::Range(0, val.len() as i64 - 1))))
+                TUnion::from_atomic(TAtomic::Scalar(TScalar::Integer(TInteger::Range(
+                    -(val.len() as i64),
+                    val.len() as i64 - 1,
+                ))))
             }
         } else {
             get_int()
@@ -1666,7 +1850,7 @@ where
         get_int()
     };
 
-    if is_contained_by(
+    let index_is_valid = is_contained_by(
         context.codebase,
         index_type,
         &valid_index_type,
@@ -1674,14 +1858,19 @@ where
         false,
         false,
         &mut ComparisonResult::new(),
-    ) {
+    );
+
+    if index_is_valid {
         *has_valid_expected_index = true;
     } else {
         expected_index_types.push(valid_index_type);
     }
 
+    let definitely_set = non_empty
+        && if is_literal { index_is_valid } else { matches!(index_type.get_single_literal_int_value(), Some(0 | -1)) };
+
     let mut result = if non_empty { get_non_empty_string() } else { get_string() };
-    if !non_empty {
+    if !definitely_set {
         result.set_possibly_undefined(true, None);
     }
 
@@ -1746,9 +1935,52 @@ where
         }
     }
 
-    if matches!(mixed, TAtomic::Never) {
+    if matches!(mixed, TAtomic::Never) || mixed.is_mixed_isset_from_loop() {
         return get_mixed_maybe_from_loop(true);
     }
 
     get_mixed()
+}
+
+/// Whether `index` is a template that the array itself is keyed by (`$a[$k]` with `array<K, V> $a` and `K $k`):
+/// such a key was produced as a key of that array, so it is one.
+fn is_key_template_of(index: &TAtomic, array_like_type: &TUnion, codebase: &CodebaseMetadata) -> bool {
+    let TAtomic::GenericParameter(parameter) = index else {
+        return false;
+    };
+
+    array_like_type.types.iter().any(|atomic| {
+        let TAtomic::Array(array) = atomic else {
+            return false;
+        };
+
+        get_array_parameters(array, codebase).0.types.iter().any(|key| {
+            matches!(key, TAtomic::GenericParameter(key)
+                if key.parameter_name == parameter.parameter_name && key.defining_entity == parameter.defining_entity)
+        })
+    })
+}
+
+fn without_late_static_class_strings(index_type: &TUnion) -> Cow<'_, TUnion> {
+    if !index_type.types.iter().any(|atomic| {
+        matches!(
+            atomic,
+            TAtomic::Scalar(TScalar::ClassLikeString(TClassLikeString::OfType { constraint, .. }))
+                if matches!(constraint.as_ref(), TAtomic::Object(TObject::Named(named)) if named.is_static)
+        )
+    }) {
+        return Cow::Borrowed(index_type);
+    }
+
+    let mut index_type = index_type.clone();
+    for atomic in index_type.types.to_mut() {
+        if let TAtomic::Scalar(TScalar::ClassLikeString(TClassLikeString::OfType { constraint, .. })) = atomic
+            && let TAtomic::Object(TObject::Named(named)) = Arc::make_mut(constraint)
+        {
+            named.is_static = false;
+            named.is_this = false;
+        }
+    }
+
+    Cow::Owned(index_type)
 }

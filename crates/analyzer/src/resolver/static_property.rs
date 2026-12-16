@@ -22,6 +22,7 @@ use crate::context::Context;
 use crate::context::block::BlockContext;
 use crate::error::AnalysisError;
 use crate::expression::unary::cast_type_to_string;
+use crate::resolver::class_name::report_deprecated_class_reference;
 use crate::resolver::class_name::report_non_existent_class_like;
 use crate::resolver::class_name::resolve_classnames_from_expression;
 use crate::resolver::property::PropertyResolutionResult;
@@ -46,9 +47,14 @@ where
 {
     let mut result = PropertyResolutionResult::default();
 
-    let classnames = resolve_classnames_from_expression(context, block_context, artifacts, class_expression, false)?;
+    let class_is_analyzed = (for_assignment || block_context.flags.target_operands_analyzed())
+        && artifacts.get_expression_type(class_expression).is_some();
+    let classnames =
+        resolve_classnames_from_expression(context, block_context, artifacts, class_expression, class_is_analyzed)?;
+    report_deprecated_class_reference(context, block_context, class_expression);
     if let Some(class_type) = artifacts.get_expression_type(class_expression)
         && class_type.is_nullable()
+        && !class_type.ignore_nullable_issues()
     {
         result.encountered_null = true;
     }
@@ -64,9 +70,12 @@ where
             }
             Variable::Indirect(indirect_variable) => {
                 let was_inside_general_use = block_context.flags.inside_general_use();
+                let was_inside_isset = block_context.flags.inside_isset();
                 block_context.flags.set_inside_general_use(true);
+                block_context.flags.set_inside_isset(false);
                 indirect_variable.expression.analyze(context, block_context, artifacts)?;
                 block_context.flags.set_inside_general_use(was_inside_general_use);
+                block_context.flags.set_inside_isset(was_inside_isset);
 
                 (
                     artifacts.get_rc_expression_type(indirect_variable.expression).cloned(),
@@ -75,9 +84,12 @@ where
             }
             Variable::Nested(nested_variable) => {
                 let was_inside_general_use = block_context.flags.inside_general_use();
+                let was_inside_isset = block_context.flags.inside_isset();
                 block_context.flags.set_inside_general_use(true);
+                block_context.flags.set_inside_isset(false);
                 nested_variable.variable.analyze(context, block_context, artifacts)?;
                 block_context.flags.set_inside_general_use(was_inside_general_use);
+                block_context.flags.set_inside_isset(was_inside_isset);
 
                 (
                     artifacts.get_rc_expression_type(nested_variable.variable).cloned(),
@@ -145,7 +157,7 @@ where
                 })
                 .unwrap_or(fqcn);
 
-            if let Some(resolved_property) = find_static_property_in_class(
+            if let Some(mut resolved_property) = find_static_property_in_class(
                 context,
                 block_context,
                 fqcn,
@@ -155,6 +167,18 @@ where
                 &mut result,
                 check_deprecation,
             ) {
+                if !for_assignment
+                    && let Some(declaring_class_id) = resolved_property.declaring_class_id
+                    && let Some(property_metadata) = context
+                        .codebase
+                        .get_class_like(declaring_class_id.as_bytes())
+                        .and_then(|metadata| metadata.properties.get(&resolved_property.property_name))
+                    && property_metadata.type_declaration_metadata.is_some()
+                    && !property_metadata.flags.has_default()
+                {
+                    resolved_property.property_type.set_possibly_undefined(true, None);
+                }
+
                 result.properties.push(resolved_property);
             }
         }
@@ -248,7 +272,13 @@ where
                 }
 
                 if check_deprecation && !block_context.is_enclosing_scope_deprecated() {
-                    report_deprecated_property(context, required_declaring_metadata, prop_meta, variable.span());
+                    report_deprecated_property(
+                        context,
+                        &block_context.scope,
+                        required_declaring_metadata,
+                        prop_meta,
+                        variable.span(),
+                    );
                 }
 
                 let mut property_type =
@@ -321,7 +351,13 @@ where
     }
 
     if check_deprecation && !block_context.is_enclosing_scope_deprecated() {
-        report_deprecated_property(context, declaring_class_metadata, property_metadata, variable.span());
+        report_deprecated_property(
+            context,
+            &block_context.scope,
+            declaring_class_metadata,
+            property_metadata,
+            variable.span(),
+        );
     }
 
     let mut property_type =

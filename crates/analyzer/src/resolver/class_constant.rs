@@ -18,7 +18,6 @@ use mago_codex::ttype::expander::TypeExpansionOptions;
 use mago_codex::ttype::get_class_string;
 use mago_codex::ttype::get_mixed;
 use mago_codex::ttype::union::TUnion;
-use mago_codex::ttype::wrap_atomic;
 use mago_reporting::Annotation;
 use mago_reporting::Issue;
 use mago_span::HasSpan;
@@ -35,6 +34,7 @@ use crate::context::block::BlockContext;
 use crate::error::AnalysisError;
 use crate::resolver::class_name::ResolutionOrigin;
 use crate::resolver::class_name::ResolvedClassname;
+use crate::resolver::class_name::report_deprecated_class_reference;
 use crate::resolver::class_name::resolve_classnames_from_expression;
 use crate::resolver::selector::ResolvedSelector;
 use crate::resolver::selector::resolve_constant_selector;
@@ -78,6 +78,10 @@ where
     // 1. Resolve all possible class names from the expression.
     let classnames =
         resolve_classnames_from_expression(context, block_context, artifacts, class_expr, class_expr_is_analyzed)?;
+    if !matches!(constant_selector, ClassLikeConstantSelector::Identifier(identifier) if identifier.value.eq_ignore_ascii_case(b"class"))
+    {
+        report_deprecated_class_reference(context, block_context, class_expr);
+    }
 
     // 2. Resolve all possible constant names from the selector.
     let selectors = resolve_constant_selector(context, block_context, artifacts, constant_selector)?;
@@ -308,7 +312,7 @@ fn is_valid_trait_constant_access(origin: &ResolutionOrigin, inside_class_like_a
         // static::CONSTANT
         | ResolutionOrigin::Static { .. }
         // $this::CONSTANT
-        | ResolutionOrigin::Object { is_this: true }
+        | ResolutionOrigin::Object { is_this: true, .. }
     )
 }
 
@@ -325,7 +329,6 @@ fn class_constant_type(constant_metadata: &ClassLikeConstantMetadata) -> TUnion 
     constant_metadata
         .inferred_type
         .clone()
-        .map(wrap_atomic)
         .or_else(|| constant_metadata.type_metadata.clone().map(|type_metadata| type_metadata.type_union))
         .unwrap_or_else(get_mixed)
 }
@@ -433,7 +436,7 @@ where
         );
 
         return Some(ResolvedConstant {
-            const_type,
+            const_type: constant_metadata.narrow_to_native_type(const_type, metadata.name, context.codebase),
             declaration: Some((MemberKind::ClassConstant, constant_metadata.span.subspan(0, const_name.len() as u32))),
         });
     }
@@ -444,6 +447,15 @@ where
     {
         let display = format!("{}::{}", metadata.original_name, const_name);
         crate::utils::availability::check_enum_case_availability(context, enum_case_metadata, &display, const_span);
+
+        if enum_case_metadata.flags.is_deprecated() {
+            context.collector.report_with_code(
+                IssueCode::DeprecatedClassConstant,
+                Issue::warning(format!("Use of deprecated enum case `{display}`."))
+                    .with_annotation(Annotation::primary(const_span).with_message("This enum case is deprecated"))
+                    .with_help(format!("Check the documentation for `{display}` for a replacement.")),
+            );
+        }
 
         let const_type =
             TUnion::from_atomic(TAtomic::Object(TObject::Enum(TEnum::new_case(metadata.original_name, const_name))));
@@ -481,7 +493,6 @@ where
                 constant_metadata
                     .inferred_type
                     .clone()
-                    .map(wrap_atomic)
                     .or_else(|| constant_metadata.type_metadata.clone().map(|s| s.type_union))
                     .unwrap_or_else(get_mixed)
             };

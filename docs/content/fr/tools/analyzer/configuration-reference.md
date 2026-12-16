@@ -93,12 +93,14 @@ Ces indicateurs activent ou désactivent des analyses individuelles. Les valeurs
 | `find-unused-expressions` | `true` | Signale les expressions dont le résultat est ignoré, comme `$a + $b;`. |
 | `find-unused-definitions` | `true` | Signale les définitions privées qui ne sont jamais référencées. |
 | `find-overly-wide-return-types` | `false` | Avertit lorsqu'un type de retour déclaré contient une branche que le corps ne produit jamais, comme `: string\|false` sur une fonction qui retourne toujours une chaîne. Disponible depuis 1.20.0. |
+| `find-overly-wide-throw-types` | `false` | Avertit lorsqu'un type `@throws` documenté ne peut pas s'échapper de la fonction ou de la méthode. |
 | `analyze-dead-code` | `false` | Analyse le code qui semble inaccessible. |
 | `memoize-properties` | `true` | Suit les valeurs littérales de propriété pour une inférence plus précise, au prix d'un peu de mémoire. |
 | `allow-possibly-undefined-array-keys` | `true` | **Déprécié.** Autorise l'accès aux clés qui peuvent manquer sans le signaler. Le passer à `false` signale uniquement les lectures de `array<K, V>` avec une clé littérale unique et n'élargit pas le type à `T\|null`. Préférez `strict-array-index-existence`. |
 | `check-throws` | `false` | Signale les exceptions non capturées qui ne sont ni interceptées ni documentées avec `@throws`. |
 | `check-dead-catch` | `false` | Signale les clauses `catch` qui ne correspondent à aucune exception connue du bloc `try`. Nécessite `check-throws` ; du code non documenté peut malgré tout lancer des exceptions invisibles pour l'analyseur. |
 | `check-throw-type-covariance` | `false` | Vérifie la covariance des contrats `@throws` dans les redéfinitions et implémentations. Sans annotation, le type est `Throwable`; utilisez `@throws void` pour indiquer l’absence d’exception. |
+| `strict-arithmetic` | `false` | Type l'arithmétique entière qui peut déborder comme pouvant produire un float, comme le fait PHP : `$int + 1` est `int\|finite-float`, car `PHP_INT_MAX + 1` est un float. Les résultats qui ne peuvent pas déborder restent `int` : `int<0, 100> + 1`, `$i + 1` après `$i < $n`, et `count($array) + 1`, car tableaux et chaînes ont une taille maximale. |
 | `check-missing-override` | `false` | Signale les attributs `#[Override]` manquants sur les méthodes redéfinissantes (PHP 8.3+). |
 | `find-unused-parameters` | `false` | Signale les paramètres qui ne sont jamais lus. |
 | `strict-list-index-checks` | `false` | Exige que tout entier utilisé comme index de liste soit prouvé non négatif. |
@@ -164,7 +166,7 @@ Une entrée simple comme `boot` accepte une méthode correspondante sur n'import
 
 ## Filtrage d'exceptions
 
-Lorsque `check-throws` est activé, deux options vous permettent d'ignorer des exceptions spécifiques.
+Lorsque `check-throws` ou `find-overly-wide-throw-types` est activé, deux options vous permettent d'ignorer des exceptions spécifiques.
 
 | Option | Type | Défaut | Description |
 | :--- | :--- | :--- | :--- |
@@ -287,6 +289,7 @@ L'analyseur s'exécute à une rigueur modérée par défaut. Augmentez-la en act
 find-unused-expressions = true
 find-unused-definitions = true
 find-overly-wide-return-types = true
+find-overly-wide-throw-types = true
 analyze-dead-code = true
 check-throws = true
 check-dead-catch = true
@@ -363,7 +366,7 @@ L'analyseur utilise des seuils internes pour équilibrer profondeur et vitesse. 
 | `string-combination-threshold` | `u16` | `128` | Nombre maximal de chaînes littérales suivies avant la généralisation à `string`. |
 | `integer-combination-threshold` | `u16` | `128` | Nombre maximal d'entiers littéraux suivis avant la généralisation à `int`. |
 | `array-combination-threshold` | `u16` | `32` | Nombre maximal de formes de tableaux clés scellés suivies individuellement avant fusion. |
-| `loop-assignment-depth-threshold` | `u8` | `1` | Profondeur maximale d'itération à point fixe de boucle. `0` désactive la ré-itération. |
+| `loop-assignment-depth-threshold` | `u8` | `2` | Profondeur maximale d'itération à point fixe de boucle. `0` désactive la ré-itération. |
 | `slow-file-warning-threshold-ms` | `u16` | `5000` | Émet un avertissement si l'analyse d'un fichier dépasse cette durée en millisecondes. |
 
 `string-concat-combination-threshold` est toujours accepté comme alias pour `string-combination-threshold`.
@@ -383,7 +386,7 @@ L'analyseur transforme les contraintes de type en formules logiques sous Forme N
 - La taille de formule est le plafond global de complexité avant que l'analyseur ne se rabatte sur une inférence plus simple.
 - Les seuils de combinaison de chaînes / entiers plafonnent combien de valeurs littérales sont suivies avant que l'analyseur ne s'élargisse à `string` ou `int`. Sans ceux-ci, de très grands tableaux ou instructions switch pousseraient le coût de combinaison à O(n²).
 - Le seuil de combinaison de tableaux plafonne combien de formes distinctes de tableaux clés scellés sont gardées séparées pendant la combinaison de types. Lorsque du code procédural accumule de nombreuses formes légèrement différentes pour la même variable à travers les branches, le combinateur garde chacune jusqu'à ce que ce seuil soit atteint et les fusionne en une forme généralisée. Augmentez-le pour du code qui dépend d'un raffinement très précis par clé.
-- Le seuil de profondeur d'affectation de boucle plafonne combien d'itérations à point fixe l'analyseur de boucle exécute sur chaque corps de boucle. Avec une chaîne de `N` dépendances portées par la boucle, jusqu'à `N` passes supplémentaires peuvent être nécessaires pour que les types à la fin de la chaîne se stabilisent complètement ; chaque passe ré-analyse tout le corps. Le défaut de `1` est suffisant pour presque tout code réel. Augmentez-le à `2` ou `3` pour les bases de code qui ont besoin d'un raffinement très précis de chaînes profondes portées par les boucles. `0` désactive complètement la ré-itération, ce qui est le réglage le plus rapide mais peut laisser certains types auto-dépendants plus larges que nécessaire.
+- Le seuil de profondeur d'affectation de boucle plafonne combien d'itérations à point fixe l'analyseur de boucle exécute sur chaque corps de boucle. Avec une chaîne de `N` dépendances portées par la boucle, jusqu'à `N` passes supplémentaires peuvent être nécessaires pour que les types à la fin de la chaîne se stabilisent complètement ; chaque passe ré-analyse tout le corps. Le défaut de `2` est suffisant pour presque tout code réel. Augmentez-le à `3` ou `4` pour les bases de code qui ont besoin d'un raffinement très précis de chaînes profondes portées par les boucles. Une boucle qui en contient une autre, ou qui se trouve dans une autre, reçoit une passe de moins, mais jamais moins d'une, car les passes se multiplient entre boucles imbriquées. `0` désactive complètement la ré-itération, ce qui est le réglage le plus rapide mais peut laisser certains types auto-dépendants plus larges que nécessaire.
 
 ### Exemples
 

@@ -37,7 +37,7 @@ const PCRE_VERSION_MAJOR = 10;
 
 const PCRE_VERSION_MINOR = 42;
 
-const PCRE_JIT_SUPPORT = 1;
+const PCRE_JIT_SUPPORT = true;
 
 /**
  * @param-out (
@@ -73,7 +73,7 @@ function preg_match_all(string $pattern, string $subject, &$matches = null, int 
  *
  * @param string|array<string> $pattern
  * @param string|array<string> $replacement
- * @param string|array<K, string> $subject
+ * @param string|array<K, scalar|Stringable|null> $subject
  *
  * @param-out non-negative-int $count
  *
@@ -91,7 +91,7 @@ function preg_replace(
 
 /**
  * @param string|array<string> $pattern
- * @param (callable(array<string>): string) $callback
+ * @param (callable(array<string>): (scalar|Stringable|null|resource)) $callback
  * @param string|array<string> $subject
  *
  * @param-out int $count
@@ -108,7 +108,7 @@ function preg_replace_callback(
 ): array|string|null {}
 
 /**
- * @param array<string, (callable(array<string>): string)> $pattern
+ * @param array<string, (callable(array<string>): (scalar|Stringable|null|resource))> $pattern
  * @param string|array<string> $subject
  *
  * @param-out int $count
@@ -141,7 +141,12 @@ function preg_filter(
 ): array|string|null {}
 
 /**
- * @return ($subject is non-empty-string ? list<non-empty-string>|false : list<string>|false)
+ * @return (
+ *     $flags is 5|7 ? list<array{non-empty-string, int<0, max>}>|false : (
+ *     $flags is 4|6 ? non-empty-list<array{string, int<0, max>}>|false : (
+ *     $flags is 1|3 ? list<non-empty-string>|false :
+ *     non-empty-list<string>|false
+ * )))
  *
  * @pure
  */
@@ -156,10 +161,11 @@ function preg_quote(string $str, ?string $delimiter = null): string {}
 
 /**
  * @template K of array-key
+ * @template V
  *
- * @param array<K, string> $array
+ * @param array<K, V> $array
  *
- * @return array<K, string>|false
+ * @return array<K, V>|false
  *
  * @pure
  */

@@ -27,7 +27,7 @@ class SimpleXMLElement implements Traversable, ArrayAccess, Countable, Iterator,
     public function saveXML(?string $filename = null): string|bool {}
 
     /**
-     * @return list<SimpleXMLElement>|false|null
+     * @return list<static>|false|null
      */
     public function xpath(string $expression): array|false|null {}
 
@@ -54,6 +54,9 @@ class SimpleXMLElement implements Traversable, ArrayAccess, Countable, Iterator,
     public function addAttribute(string $qualifiedName, string $value, ?string $namespace = null): void {}
 
     public function __toString(): string {}
+
+    #[Mago\AvailableSince(80300)]
+    public function __debugInfo(): ?array {}
 
     /**
      * @return int<0, max>
@@ -92,10 +95,7 @@ class SimpleXMLElement implements Traversable, ArrayAccess, Countable, Iterator,
 
     public function valid(): bool {}
 
-    /**
-     * @return SimpleXMLElement|null
-     */
-    public function current(): ?static {}
+    public function current(): static {}
 
     public function key(): string {}
 
@@ -103,6 +103,9 @@ class SimpleXMLElement implements Traversable, ArrayAccess, Countable, Iterator,
 
     public function hasChildren(): bool {}
 
+    /**
+     * @return static|null
+     */
     public function getChildren(): ?SimpleXMLElement {}
 }
 

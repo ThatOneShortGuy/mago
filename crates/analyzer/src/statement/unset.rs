@@ -10,6 +10,7 @@ use mago_codex::ttype::atomic::array::TArray;
 use mago_codex::ttype::atomic::array::key::ArrayKey;
 use mago_codex::ttype::atomic::array::keyed::TKeyedArray;
 use mago_codex::ttype::atomic::array::list::TList;
+use mago_codex::ttype::atomic::mixed::truthiness::TMixedTruthiness;
 use mago_codex::ttype::atomic::object::TObject;
 use mago_codex::ttype::get_int;
 use mago_codex::ttype::union::TUnion;
@@ -28,6 +29,7 @@ use crate::code::IssueCode;
 use crate::context::Context;
 use crate::context::block::BlockContext;
 use crate::error::AnalysisError;
+use crate::expression::assignment::forget_stable_method_results;
 use crate::utils::expression::get_block_expression_id;
 use crate::utils::expression::get_root_expression_id;
 use crate::visibility::ProtectedMember;
@@ -60,8 +62,13 @@ impl<'ast, 'arena> Analyzable<'ast, 'arena> for Unset<'arena> {
                 artifacts.record_loop_assignment_target(*value_id);
 
                 block_context.remove_variable(value_id.as_bytes(), true, context);
+                block_context.remove_possible_reference(value_id.as_bytes());
                 block_context.possibly_assigned_variable_ids.insert(*value_id);
                 block_context.references_possibly_from_confusing_scope.remove(value_id);
+            }
+
+            if !matches!(value, Expression::Variable(_)) {
+                forget_stable_method_results(block_context, value);
             }
 
             check_property_unset(context, block_context, artifacts, self.unset.span, value);
@@ -130,7 +137,12 @@ impl<'ast, 'arena> Analyzable<'ast, 'arena> for Unset<'arena> {
                     }
 
                     let TAtomic::Array(array) = atomic else {
-                        atomics.push(atomic);
+                        atomics.push(match atomic {
+                            TAtomic::Mixed(mixed) if mixed.is_truthy() => {
+                                TAtomic::Mixed(mixed.with_truthiness(TMixedTruthiness::Undetermined))
+                            }
+                            atomic => atomic,
+                        });
 
                         continue;
                     };
@@ -342,6 +354,7 @@ impl<'ast, 'arena> Analyzable<'ast, 'arena> for Unset<'arena> {
                 let rc = Rc::new(TUnion::from_vec(atomics));
 
                 block_context.locals.insert(array_id, Rc::clone(&rc));
+                block_context.forget_in_array_facts(array_id);
                 block_context.remove_variable_from_conflicting_clauses(context, array_id, Some(rc.as_ref()));
                 write_back_to_holding_arrays(context, block_context, artifacts, array_access.array, rc);
             };
@@ -407,6 +420,7 @@ fn write_back_to_holding_arrays<A>(
 
         array_type = Rc::new(holder_type);
         block_context.locals.insert(holder_id, Rc::clone(&array_type));
+        block_context.forget_in_array_facts(holder_id);
         array = holder_access.array;
     }
 }

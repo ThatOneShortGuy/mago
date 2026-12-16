@@ -464,7 +464,7 @@ namespace {
         public function errorCode(): ?string {}
 
         /**
-         * @return array{0: string, 1: int, 2: string}
+         * @return array{0: string, 1: int|null, 2: string|null}
          */
         #[TentativeType]
         public function errorInfo(): array {}
@@ -477,10 +477,6 @@ namespace {
 
         #[TentativeType]
         public function quote(string $string, int $type = PDO::PARAM_STR): string|false {}
-
-        final public function __wakeup() {}
-
-        final public function __sleep() {}
 
         #[TentativeType]
         public static function getAvailableDrivers(): array {}
@@ -604,6 +600,7 @@ namespace {
         /**
          * @throws PDOException
          */
+        #[Mago\AvailableSince(80400)]
         public static function connect(
             string $dsn,
             ?string $username = null,
@@ -696,7 +693,7 @@ namespace {
         public function errorCode(): ?string {}
 
         /**
-         * @return array{0: string, 1: int, 2: string}
+         * @return array{0: string, 1: int|null, 2: string|null}
          */
         #[TentativeType]
         public function errorInfo(): array {}
@@ -753,13 +750,7 @@ namespace {
 
         public function debugDumpParams(): ?bool {}
 
-        final public function __wakeup() {}
-
-        final public function __sleep() {}
-
         public function getIterator(): Iterator {}
-
-        public function connect() {}
     }
 
     final class PDORow
@@ -782,13 +773,37 @@ namespace Pdo {
     #[Mago\AvailableSince(80400)]
     class Sqlite extends PDO
     {
-        public const int DETERMINISTIC = 0;
+        public const int DETERMINISTIC = 2048;
         public const int OPEN_READONLY = 1;
-        public const int OPEN_READWRITE = 0;
-        public const int OPEN_CREATE = 0;
-        public const int ATTR_OPEN_FLAGS = 0;
-        public const int ATTR_READONLY_STATEMENT = 0;
-        public const int ATTR_EXTENDED_RESULT_CODES = 0;
+        public const int OPEN_READWRITE = 2;
+        public const int OPEN_CREATE = 4;
+        public const int ATTR_OPEN_FLAGS = 1000;
+        public const int ATTR_READONLY_STATEMENT = 1001;
+        public const int ATTR_EXTENDED_RESULT_CODES = 1002;
+        #[Mago\AvailableSince(80500)]
+        public const int ATTR_BUSY_STATEMENT = 1003;
+        #[Mago\AvailableSince(80500)]
+        public const int ATTR_EXPLAIN_STATEMENT = 1004;
+        #[Mago\AvailableSince(80500)]
+        public const int ATTR_TRANSACTION_MODE = 1005;
+        #[Mago\AvailableSince(80500)]
+        public const int TRANSACTION_MODE_DEFERRED = 0;
+        #[Mago\AvailableSince(80500)]
+        public const int TRANSACTION_MODE_IMMEDIATE = 1;
+        #[Mago\AvailableSince(80500)]
+        public const int TRANSACTION_MODE_EXCLUSIVE = 2;
+        #[Mago\AvailableSince(80500)]
+        public const int EXPLAIN_MODE_PREPARED = 0;
+        #[Mago\AvailableSince(80500)]
+        public const int EXPLAIN_MODE_EXPLAIN = 1;
+        #[Mago\AvailableSince(80500)]
+        public const int EXPLAIN_MODE_EXPLAIN_QUERY_PLAN = 2;
+        #[Mago\AvailableSince(80500)]
+        public const int OK = 0;
+        #[Mago\AvailableSince(80500)]
+        public const int DENY = 1;
+        #[Mago\AvailableSince(80500)]
+        public const int IGNORE = 2;
 
         public function createAggregate(string $name, callable $step, callable $finalize, int $numArgs = -1): bool {}
 
@@ -811,6 +826,9 @@ namespace Pdo {
             ?string $dbname = 'main',
             int $flags = \Pdo\Sqlite::OPEN_READONLY,
         ) {}
+
+        #[Mago\AvailableSince(80500)]
+        public function setAuthorizer(?callable $callback): void {}
     }
 
     #[Mago\AvailableSince(80400)]
@@ -844,6 +862,8 @@ namespace Pdo {
     {
         public const int ATTR_DISABLE_PREPARES = 1000;
         public const int ATTR_RESULT_MEMORY_SIZE = 1001;
+        #[Mago\AvailableSince(80600)]
+        public const int ATTR_CHUNK_SIZE = 1002;
         public const int TRANSACTION_IDLE = 0;
         public const int TRANSACTION_ACTIVE = 1;
         public const int TRANSACTION_INTRANS = 2;

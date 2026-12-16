@@ -19,6 +19,7 @@ use mago_codex::ttype::get_mixed;
 use mago_codex::ttype::get_never;
 use mago_codex::ttype::union::TUnion;
 
+use crate::expression::array::merge_spread_members;
 use crate::plugin::context::InvocationInfo;
 use crate::plugin::context::ProviderContext;
 use crate::plugin::provider::Provider;
@@ -77,6 +78,10 @@ impl FunctionReturnTypeProvider for ArrayMergeProvider {
         for (argument_index, invocation_argument) in arguments.iter().enumerate() {
             let argument_expr = invocation_argument.value()?;
             let argument_type = context.get_expression_type(argument_expr)?;
+            let merged_members = (!argument_type.is_single() && !invocation_argument.is_unpacked())
+                .then(|| merge_spread_members(argument_type, codebase, CombinerOptions::default()))
+                .flatten();
+            let argument_type = merged_members.as_ref().unwrap_or(argument_type);
 
             if !argument_type.is_single() {
                 return None;
@@ -89,8 +94,24 @@ impl FunctionReturnTypeProvider for ArrayMergeProvider {
                     return None;
                 }
 
+                let mut value_type = value_type;
                 if argument_type.get_single().is_non_empty_list() || argument_type.get_single().is_non_empty_array() {
                     any_argument_non_empty = true;
+                } else if let TAtomic::Array(TArray::Keyed(keyed)) = &mut value_type.types.to_mut()[0] {
+                    keyed.non_empty = false;
+                    if let Some(items) = keyed.known_items.as_mut() {
+                        for (optional, _) in Arc::make_mut(items).values_mut() {
+                            *optional = true;
+                        }
+                    }
+                } else if let TAtomic::Array(TArray::List(list)) = &mut value_type.types.to_mut()[0] {
+                    list.non_empty = false;
+                    list.known_count = None;
+                    if let Some(elements) = list.known_elements.as_mut() {
+                        for (optional, _) in Arc::make_mut(elements).values_mut() {
+                            *optional = true;
+                        }
+                    }
                 }
 
                 Cow::Owned(value_type)
@@ -98,7 +119,16 @@ impl FunctionReturnTypeProvider for ArrayMergeProvider {
                 Cow::Borrowed(argument_type)
             };
 
-            let iterable = argument_type.get_single();
+            let mixed_array;
+            let iterable = if argument_type.get_single().is_mixed() {
+                mixed_array = TAtomic::Array(TArray::Keyed(TKeyedArray::new_with_parameters(
+                    Arc::new(get_arraykey()),
+                    Arc::new(get_mixed()),
+                )));
+                &mixed_array
+            } else {
+                argument_type.get_single()
+            };
 
             if let TAtomic::Array(array) = iterable {
                 match array {
@@ -120,11 +150,29 @@ impl FunctionReturnTypeProvider for ArrayMergeProvider {
                             && keyed.parameters.as_ref().is_none_or(|(key_type, _)| key_type.is_int());
 
                         if let Some(items) = keyed.known_items.as_deref() {
+                            let int_items: Vec<&(bool, TUnion)> = items
+                                .iter()
+                                .filter(|(key, _)| matches!(key, ArrayKey::Integer(_)))
+                                .map(|(_, item)| item)
+                                .collect();
+                            let unordered_int_value =
+                                (int_items.len() > 1 && int_items.iter().all(|(optional, _)| !optional)).then(|| {
+                                    int_items.iter().skip(1).fold(int_items[0].1.clone(), |combined, (_, value)| {
+                                        combine_union_types(&combined, value, codebase, CombinerOptions::default())
+                                    })
+                                });
+                            let int_keys_have_offsets =
+                                keyed.parameters.as_ref().is_none_or(|(key_type, _)| !key_type.has_int())
+                                    && (int_items.len() < 2 || unordered_int_value.is_some());
+
                             for (key, (optional, value)) in items {
                                 if let ArrayKey::Integer(_) = key {
                                     match next_int_key {
-                                        Some(index) if !optional => {
-                                            merged_items.insert(ArrayKey::Integer(index), (false, value.clone()));
+                                        Some(index) if !optional && int_keys_have_offsets => {
+                                            merged_items.insert(
+                                                ArrayKey::Integer(index),
+                                                (false, unordered_int_value.as_ref().unwrap_or(value).clone()),
+                                            );
                                             next_int_key = Some(index + 1);
                                         }
                                         _ => {

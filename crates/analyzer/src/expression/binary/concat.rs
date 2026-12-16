@@ -1,8 +1,8 @@
 use mago_allocator::Arena;
 use std::rc::Rc;
 
+use mago_word::Word;
 use mago_word::concat_word;
-use mago_word::f64_word;
 use mago_word::i64_word;
 use mago_word::word;
 
@@ -12,6 +12,7 @@ use mago_codex::ttype::atomic::scalar::TScalar;
 use mago_codex::ttype::atomic::scalar::string::TString;
 use mago_codex::ttype::atomic::scalar::string::TStringCasing;
 use mago_codex::ttype::atomic::scalar::string::TStringLiteral;
+use mago_codex::ttype::get_mixed_maybe_from_loop;
 use mago_codex::ttype::get_string;
 use mago_codex::ttype::get_string_with_props;
 use mago_codex::ttype::union::TUnion;
@@ -28,6 +29,7 @@ use crate::code::IssueCode;
 use crate::context::Context;
 use crate::context::block::BlockContext;
 use crate::error::AnalysisError;
+use crate::expression::access::property_access::is_isset_from_loop_mixed;
 
 /// Iteratively collects all operands in a string concatenation chain.
 ///
@@ -73,6 +75,12 @@ where
 
     for operand in &operands {
         operand.analyze(context, block_context, artifacts)?;
+    }
+
+    if operands.iter().any(|operand| is_isset_from_loop_mixed(artifacts.get_expression_type(operand))) {
+        artifacts.set_expression_type(binary, get_mixed_maybe_from_loop(true));
+
+        return Ok(());
     }
 
     let len = operands.len();
@@ -192,21 +200,40 @@ fn analyze_string_concat_operand<'arena, A>(
 
         match operand_atomic_type {
             TAtomic::GenericParameter(parameter) => {
+                let is_stringable_object = |atom: &TAtomic| matches!(atom, TAtomic::Object(object) if object.get_name().is_some_and(|name| context.codebase.method_exists(name.as_bytes(), b"__toString")));
                 let constraint = parameter.constraint.as_ref();
-                let constraint_is_concatenable = !constraint.types.is_empty()
-                    && constraint.types.iter().all(|atom| match atom {
-                        TAtomic::Scalar(scalar) => {
-                            scalar.is_any_string()
-                                || scalar.is_int()
-                                || scalar.is_float()
-                                || scalar.is_array_key()
-                                || scalar.is_numeric()
-                        }
-                        _ => false,
-                    });
+                let stringable_through_intersection =
+                    parameter.intersection_types.as_ref().is_some_and(|types| types.iter().any(is_stringable_object));
+                let constraint_is_concatenable = stringable_through_intersection
+                    || !constraint.types.is_empty()
+                        && constraint.types.iter().all(|atom| match atom {
+                            TAtomic::Scalar(scalar) => {
+                                scalar.is_any_string()
+                                    || scalar.is_int()
+                                    || scalar.is_float()
+                                    || scalar.is_array_key()
+                                    || scalar.is_numeric()
+                            }
+                            _ => is_stringable_object(atom),
+                        });
 
                 if constraint_is_concatenable {
                     current_atomic_is_valid = true;
+
+                    if stringable_through_intersection || constraint.types.iter().any(is_stringable_object) {
+                        context.collector.report_with_code(
+                            IssueCode::ImplicitToStringCast,
+                            Issue::warning(format!(
+                                "Implicit conversion to `string` for {side} operand via `{}::__toString()`.",
+                                parameter.parameter_name
+                            ))
+                            .with_annotation(Annotation::primary(operand.span()).with_message(format!(
+                                "Template `{}` implicitly converted using `__toString()`",
+                                parameter.parameter_name
+                            )))
+                            .with_help("Cast the value explicitly with `(string)` to make the conversion visible."),
+                        );
+                    }
                 } else if parameter.constraint.is_mixed() {
                     if !reported_invalid_issue {
                         context.collector.report_with_code(
@@ -537,6 +564,47 @@ fn concat_string_lists(left_strings: Vec<TString>, right_strings: &[TString], th
     result_strings
 }
 
+/// The text PHP gives a float converted to a string (`precision` = 14): `100`, `0.3`, `1.0E+15`, `-INF`, `NAN`.
+pub(crate) fn php_float_string(value: f64) -> Word {
+    if value.is_nan() {
+        return word("NAN");
+    }
+
+    if value.is_infinite() {
+        return word(if value > 0.0 { "INF" } else { "-INF" });
+    }
+
+    let sign = if value.is_sign_negative() { "-" } else { "" };
+    if value == 0.0 {
+        return word(if sign.is_empty() { "0" } else { "-0" });
+    }
+
+    let scientific = format!("{:.13e}", value.abs());
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let digits = mantissa.replace('.', "");
+    let digits = digits.trim_end_matches('0');
+    let point = exponent + 1;
+
+    let text = if !(-3..=14).contains(&point) {
+        let (first, rest) = digits.split_at(1);
+        let rest = if rest.is_empty() { "0" } else { rest };
+        let exponent_sign = if exponent < 0 { '-' } else { '+' };
+
+        format!("{sign}{first}.{rest}E{exponent_sign}{}", exponent.unsigned_abs())
+    } else if point <= 0 {
+        format!("{sign}0.{}{digits}", "0".repeat(point.unsigned_abs() as usize))
+    } else if digits.len() <= point as usize {
+        format!("{sign}{digits}{}", "0".repeat(point as usize - digits.len()))
+    } else {
+        let (whole, fraction) = digits.split_at(point as usize);
+
+        format!("{sign}{whole}.{fraction}")
+    };
+
+    word(&text)
+}
+
 #[inline]
 pub(crate) fn get_operand_strings(operand_type: &TUnion) -> Vec<TString> {
     let mut operand_strings = vec![];
@@ -588,8 +656,8 @@ pub(crate) fn get_operand_strings(operand_type: &TUnion) -> Vec<TString> {
                 } else {
                     operand_strings.push(TString::general_with_props(
                         true,
-                        false,
-                        false,
+                        tint.is_positive() || tint.is_negative(),
+                        true,
                         false,
                         TStringCasing::Lowercase,
                     ));
@@ -597,14 +665,15 @@ pub(crate) fn get_operand_strings(operand_type: &TUnion) -> Vec<TString> {
             }
             TScalar::Float(tfloat) => {
                 if let Some(v) = tfloat.get_literal_value() {
-                    operand_strings.push(TString::known_literal(f64_word(v)));
+                    operand_strings.push(TString::known_literal(php_float_string(v)));
                 } else {
+                    // A finite float prints as a number, like `1.5`, `-0` or `1.0E+25`.
                     operand_strings.push(TString::general_with_props(
+                        tfloat.is_finite(),
+                        false,
                         true,
                         false,
-                        false,
-                        false,
-                        TStringCasing::Lowercase,
+                        TStringCasing::Unspecified,
                     ));
                 }
             }

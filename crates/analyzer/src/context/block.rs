@@ -10,6 +10,7 @@ use mago_codex::assertion::Assertion;
 use mago_codex::context::ScopeContext;
 use mago_codex::ttype::TType;
 use mago_codex::ttype::add_optional_union_type;
+use mago_codex::ttype::atomic::TAtomic;
 use mago_codex::ttype::combine_union_types_rc;
 use mago_codex::ttype::combiner::CombinerOptions;
 use mago_codex::ttype::comparator::ComparisonResult;
@@ -45,6 +46,7 @@ pub enum ReferenceConstraintSource {
     Static,
     Parameter,
     Argument,
+    Property,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,6 +54,13 @@ pub struct ReferenceConstraint {
     pub constraint_span: Span,
     pub source: ReferenceConstraintSource,
     pub constraint_type: Option<Rc<TUnion>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PossiblyThrownGenericException {
+    pub atomic_type: TAtomic,
+    pub span: Span,
+    pub object_names: Vec<Word>,
 }
 
 #[derive(Clone, Debug)]
@@ -65,10 +74,15 @@ pub struct BlockContext<'ctx> {
     pub possibly_assigned_variable_ids: WordSet,
     pub derived_local_sources: WordMap<Word>,
     pub foreach_variables: WordSet,
+    pub closure_captured_variables: WordSet,
+    pub closure_writes_static_properties: bool,
 
     /// Maps a variable holding the result of `get_class($source)` to `$source`, so that
     /// `get_class()` case narrowing on the holder propagates back to the tested variable.
     pub class_string_sources: WordMap<Word>,
+    /// Maps a variable to the variable or property it was assigned from while the value was an object,
+    /// so that a call on one also forgets what is known about the properties of the other.
+    pub object_alias_sources: WordMap<Word>,
     pub possibly_undefined_variable_ids: WordSet,
 
     /// Maps variable names to the number of times they have been referenced in the current scope.
@@ -102,6 +116,7 @@ pub struct BlockContext<'ctx> {
     pub known_constants: WordSet,
     pub break_types: Vec<BreakContext>,
     pub finally_scope: Option<Rc<RefCell<FinallyScope>>>,
+    pub catch_scope: Option<Rc<RefCell<FinallyScope>>>,
     pub parent_conflicting_clause_variables: WordSet,
     pub loop_bounds: (u32, u32),
     pub if_body_context: Option<Rc<RefCell<Self>>>,
@@ -109,6 +124,9 @@ pub struct BlockContext<'ctx> {
     pub logical_or_false_context: Option<Rc<RefCell<Option<Self>>>>,
     pub control_actions: ControlActionSet,
     pub possibly_thrown_exceptions: WordMap<HashSet<Span>>,
+    pub possibly_thrown_generic_exceptions: HashSet<PossiblyThrownGenericException>,
+    pub possibly_thrown_exceptions_for_too_wide: WordMap<HashSet<Span>>,
+    pub possibly_thrown_generic_exceptions_for_too_wide: HashSet<PossiblyThrownGenericException>,
 
     /// Properties that are DEFINITELY initialized in ALL code paths.
     /// Uses intersection semantics - a property must be initialized in ALL branches.
@@ -124,6 +142,9 @@ pub struct BlockContext<'ctx> {
     /// initialization checks. The declared property type is still consulted so that
     /// nullable properties are not treated as definitely uninitialized.
     pub definitely_uninitialized_property_ids: WordSet,
+
+    /// Property expression IDs stored by a read inside `isset()` or `empty()` whose object could be `null`.
+    pub unchecked_property_ids: WordSet,
 
     /// Methods called on $this that are DEFINITELY called in ALL code paths.
     /// Uses intersection semantics for tracking transitive initialization.
@@ -217,7 +238,10 @@ impl<'ctx> BlockContext<'ctx> {
             possibly_assigned_variable_ids: self.possibly_assigned_variable_ids,
             derived_local_sources: self.derived_local_sources,
             foreach_variables: self.foreach_variables,
+            closure_captured_variables: self.closure_captured_variables,
+            closure_writes_static_properties: self.closure_writes_static_properties,
             class_string_sources: self.class_string_sources,
+            object_alias_sources: self.object_alias_sources,
             possibly_undefined_variable_ids: self.possibly_undefined_variable_ids,
             referenced_counts: self.referenced_counts,
             references_in_scope: self.references_in_scope,
@@ -231,6 +255,7 @@ impl<'ctx> BlockContext<'ctx> {
             known_constants: self.known_constants,
             break_types: self.break_types,
             finally_scope: self.finally_scope,
+            catch_scope: self.catch_scope,
             parent_conflicting_clause_variables: self.parent_conflicting_clause_variables,
             loop_bounds: self.loop_bounds,
             if_body_context: None,
@@ -238,9 +263,13 @@ impl<'ctx> BlockContext<'ctx> {
             logical_or_false_context: None,
             control_actions: self.control_actions,
             possibly_thrown_exceptions: self.possibly_thrown_exceptions,
+            possibly_thrown_generic_exceptions: self.possibly_thrown_generic_exceptions,
+            possibly_thrown_exceptions_for_too_wide: self.possibly_thrown_exceptions_for_too_wide,
+            possibly_thrown_generic_exceptions_for_too_wide: self.possibly_thrown_generic_exceptions_for_too_wide,
             definitely_initialized_properties: self.definitely_initialized_properties,
             possibly_initialized_properties: self.possibly_initialized_properties,
             definitely_uninitialized_property_ids: self.definitely_uninitialized_property_ids,
+            unchecked_property_ids: self.unchecked_property_ids,
             definitely_called_methods: self.definitely_called_methods,
             called_methods: self.called_methods,
             calls_parent_initializer: self.calls_parent_initializer,
@@ -266,7 +295,10 @@ impl<'ctx> BlockContext<'ctx> {
             possibly_assigned_variable_ids: WordSet::default(),
             derived_local_sources: WordMap::default(),
             foreach_variables: WordSet::default(),
+            closure_captured_variables: WordSet::default(),
+            closure_writes_static_properties: false,
             class_string_sources: WordMap::default(),
+            object_alias_sources: WordMap::default(),
             possibly_undefined_variable_ids: WordSet::default(),
             referenced_counts: WordMap::default(),
             references_in_scope: WordMap::default(),
@@ -280,6 +312,7 @@ impl<'ctx> BlockContext<'ctx> {
             known_constants: WordSet::default(),
             break_types: Vec::new(),
             finally_scope: None,
+            catch_scope: None,
             parent_conflicting_clause_variables: WordSet::default(),
             loop_bounds: (0, 0),
             if_body_context: None,
@@ -287,9 +320,13 @@ impl<'ctx> BlockContext<'ctx> {
             logical_or_false_context: None,
             control_actions: ControlActionSet::new(),
             possibly_thrown_exceptions: WordMap::default(),
+            possibly_thrown_generic_exceptions: HashSet::default(),
+            possibly_thrown_exceptions_for_too_wide: WordMap::default(),
+            possibly_thrown_generic_exceptions_for_too_wide: HashSet::default(),
             definitely_initialized_properties: WordSet::default(),
             possibly_initialized_properties: WordSet::default(),
             definitely_uninitialized_property_ids: WordSet::default(),
+            unchecked_property_ids: WordSet::default(),
             definitely_called_methods: HashSet::default(),
             called_methods: HashSet::default(),
             calls_parent_initializer: None,
@@ -426,18 +463,32 @@ impl<'ctx> BlockContext<'ctx> {
         (included_clauses, rejected_clauses)
     }
 
+    /// Like [`Self::remove_reconciled_clause_refs`], but keeps the clauses that link several
+    /// variables, such as a flag stored from a condition: the new types do not express them.
+    pub(crate) fn partition_unreconciled_clauses(
+        clauses: &Vec<Rc<Clause>>,
+        changed_var_ids: &WordSet,
+    ) -> (Vec<Rc<Clause>>, Vec<Rc<Clause>>) {
+        let (mut included, rejected) = Self::remove_reconciled_clause_refs(clauses, changed_var_ids);
+        let (linked, rejected): (Vec<_>, Vec<_>) =
+            rejected.into_iter().partition(|clause| clause.possibilities.len() > 1);
+        included.extend(linked);
+
+        (included, rejected)
+    }
+
     pub(crate) fn retain_unreconciled_clauses(clauses: &mut Vec<Rc<Clause>>, changed_var_ids: &WordSet) {
         clauses.retain(|clause| !Self::is_reconciled_clause(clause, changed_var_ids));
     }
 
+    /// Whether narrowing these variables applied the clause. A relation between two variables, like `$a < $b`,
+    /// stays: types cannot hold it, and narrowing does not break it.
     fn is_reconciled_clause(clause: &Clause, changed_var_ids: &WordSet) -> bool {
-        !clause.wedge
-            && clause.possibilities.iter().any(|(key, assertions)| {
-                changed_var_ids.contains(key)
-                    || assertions.values().any(|assertion| {
-                        assertion.referenced_variable().is_some_and(|variable| changed_var_ids.contains(&variable))
-                    })
-            })
+        clause.mentions_any(changed_var_ids)
+            && !clause
+                .possibilities
+                .values()
+                .all(|assertions| assertions.values().all(|assertion| assertion.referenced_variable().is_some()))
     }
 
     pub(crate) fn filter_clauses<'arena, A>(
@@ -538,8 +589,6 @@ impl<'ctx> BlockContext<'ctx> {
 
         self.class_string_sources
             .retain(|holder, source| !var_has_root(*holder, remove_var_id) && !var_has_root(*source, remove_var_id));
-
-        self.parent_conflicting_clause_variables.insert(remove_var_id);
     }
 
     pub(crate) fn add_class_type_relation(&mut self, source: Word, target: Word) {
@@ -585,6 +634,22 @@ impl<'ctx> BlockContext<'ctx> {
             !var_has_root(*var_id, remove_var_id)
                 && !uses_variable_as_offset(var_id.as_bytes(), remove_var_id.as_bytes())
         });
+        self.object_alias_sources
+            .retain(|alias, source| !var_has_root(*alias, remove_var_id) && !var_has_root(*source, remove_var_id));
+    }
+
+    /// Forgets what a true `in_array()` proved about an array whose items changed.
+    pub(crate) fn forget_in_array_facts(&mut self, array_id: Word) {
+        let is_fact = |key: &Word| {
+            key.as_bytes().strip_prefix(array_id.as_bytes()).is_some_and(|rest| rest.starts_with(b"::in_array("))
+        };
+
+        if !self.locals.keys().any(is_fact) {
+            return;
+        }
+
+        self.locals.retain(|key, _| !is_fact(key));
+        self.clauses.retain(|clause| !clause.possibilities.keys().any(is_fact));
     }
 
     /// Registers a variable that is referenced conditionally, like in a property
@@ -697,7 +762,10 @@ impl<'ctx> BlockContext<'ctx> {
 
         if self.references_in_scope.contains_key(&remove_var_atom) {
             self.decrement_reference_count(remove_var_id);
+            self.references_in_scope.remove(&remove_var_atom);
         }
+
+        self.references_to_external_scope.remove(&remove_var_atom);
 
         self.locals.remove(&remove_var_atom);
         self.variables_possibly_in_scope.remove(&remove_var_atom);
@@ -833,6 +901,7 @@ impl std::fmt::Display for ReferenceConstraintSource {
             ReferenceConstraintSource::Static => write!(f, "static"),
             ReferenceConstraintSource::Parameter => write!(f, "parameter"),
             ReferenceConstraintSource::Argument => write!(f, "argument"),
+            ReferenceConstraintSource::Property => write!(f, "property"),
         }
     }
 }
@@ -1002,14 +1071,14 @@ mod tests {
         let mut retained = clauses.clone();
         BlockContext::retain_unreconciled_clauses(&mut retained, &changed);
 
-        let expected = [1, 3, 4, 5];
+        let expected = [1, 2, 3, 4, 5];
         assert_eq!(retained.len(), expected.len());
         assert!(retained.iter().zip(expected).all(|(actual, index)| Rc::ptr_eq(actual, &clauses[index])));
 
         let owned = clauses.iter().map(|clause| clause.as_ref().clone()).collect();
         let (included, rejected) = BlockContext::remove_reconciled_clauses(&owned, &changed);
         assert_eq!(included.len(), retained.len());
-        assert_eq!(rejected.len(), 2);
+        assert_eq!(rejected.len(), 1);
         assert!(included.iter().zip(&retained).all(|(a, b)| a.possibilities == b.possibilities && a.wedge == b.wedge));
     }
 

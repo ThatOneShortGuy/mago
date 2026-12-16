@@ -2,12 +2,12 @@
 
 namespace {
     /**
-     * @var string
+     * @var non-empty-string
      */
     const PGSQL_LIBPQ_VERSION = UNKNOWN;
 
     /**
-     * @var string
+     * @var non-empty-string
      */
     #[Deprecated(since: '8.0', message: 'as it is the same as PGSQL_LIBPQ_VERSION')]
     const PGSQL_LIBPQ_VERSION_STR = UNKNOWN;
@@ -566,12 +566,12 @@ namespace {
     ): object|false {}
 
     /**
-     * @return array<int, array>
+     * @return list<array<int|string, string|null>>
      */
     function pg_fetch_all(PgSql\Result $result, int $mode = PGSQL_ASSOC): array {}
 
     /**
-     * @return array<int, string|null>
+     * @return list<string|null>
      */
     function pg_fetch_all_columns(PgSql\Result $result, int $field = 0): array {}
 
@@ -897,9 +897,18 @@ namespace {
 }
 
 namespace PgSql {
-    final class Connection {}
+    final class Connection
+    {
+        private function __construct() {}
+    }
 
-    final class Result {}
+    final class Result
+    {
+        private function __construct() {}
+    }
 
-    final class Lob {}
+    final class Lob
+    {
+        private function __construct() {}
+    }
 }

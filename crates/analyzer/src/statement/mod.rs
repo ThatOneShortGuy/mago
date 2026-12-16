@@ -12,6 +12,8 @@ use mago_span::HasSpan;
 use mago_syntax::comments::docblock::PrecedingDocblocks;
 use mago_syntax::cst::Argument;
 use mago_syntax::cst::Call;
+use mago_syntax::cst::CompositeString;
+use mago_syntax::cst::DeclareBody;
 use mago_syntax::cst::Expression;
 use mago_syntax::cst::ExpressionStatement;
 use mago_syntax::cst::FunctionCall;
@@ -32,6 +34,7 @@ use crate::plugin::HookAction;
 use crate::plugin::context::HookContext;
 use crate::utils::docblock::populate_docblock_variables;
 use crate::utils::docblock::populate_docblock_variables_excluding;
+use crate::utils::docblock::populate_docblock_variables_keeping;
 use crate::utils::expression::expression_has_observable_side_effect;
 use crate::utils::expression::get_block_expression_id;
 use crate::utils::expression::get_function_like_id_from_call;
@@ -95,19 +98,41 @@ impl<'ast, 'arena> Analyzable<'ast, 'arena> for Statement<'arena> {
                     block_context,
                     artifacts,
                     true, // override existing for non-target variables
-                    Some(target_var),
+                    &[target_var],
                 );
-            } else {
-                let override_existing = !matches!(self, Statement::Foreach(_));
+            } else if let Statement::Expression(ExpressionStatement {
+                expression: Expression::Assignment(assignment),
+                ..
+            }) = self
+                && matches!(assignment.lhs, Expression::Array(_) | Expression::LegacyArray(_) | Expression::List(_))
+            {
+                let targets = Node::Expression(assignment.lhs).filter_map(|node| match node {
+                    Node::DirectVariable(variable) => Some(word(variable.name)),
+                    _ => None,
+                });
 
-                populate_docblock_variables(context, block_context, artifacts, override_existing);
+                populate_docblock_variables_excluding(context, block_context, artifacts, true, &targets);
+            } else if let Statement::Foreach(foreach) = self {
+                let loop_variables = Node::ForeachTarget(&foreach.target).filter_map(|node| match node {
+                    Node::DirectVariable(variable) => Some(word(variable.name)),
+                    _ => None,
+                });
+
+                populate_docblock_variables_keeping(context, block_context, artifacts, &loop_variables);
+            } else {
+                populate_docblock_variables(context, block_context, artifacts, true);
             }
         }
 
         let result = match self {
+            Statement::Declare(declare) => match &declare.body {
+                DeclareBody::Statement(statement) => statement.analyze(context, block_context, artifacts),
+                DeclareBody::ColonDelimited(body) => {
+                    analyze_statements(body.statements.as_slice(), context, block_context, artifacts)
+                }
+            },
             Statement::Inline(_)
             | Statement::OpeningTag(_)
-            | Statement::Declare(_)
             | Statement::Noop(_)
             | Statement::ClosingTag(_)
             | Statement::HaltCompiler(_) => {
@@ -336,6 +361,7 @@ fn detect_unused_statement_expressions<'ast, 'arena, A>(
 
     let useless_expression_message: &str = match expression {
         Expression::Literal(_) => "Evaluating a literal as a statement has no effect.",
+        Expression::CompositeString(CompositeString::ShellExecute(_)) => return,
         Expression::CompositeString(_) => "Evaluating a string as a statement has no effect.",
         Expression::Array(_) | Expression::LegacyArray(_) | Expression::List(_) => {
             "Creating an array or list as a statement has no effect."
@@ -417,7 +443,11 @@ fn detect_unused_statement_expressions<'ast, 'arena, A>(
             let name = context.resolved_names.get(function_name);
 
             let Some(function) = context.codebase.get_function(name).or_else(|| {
-                if function_name.is_local() { context.codebase.get_function(unqualified_name) } else { None }
+                if function_name.is_local() && !context.resolved_names.is_imported(function_name) {
+                    context.codebase.get_function(unqualified_name)
+                } else {
+                    None
+                }
             }) else {
                 return;
             };

@@ -384,7 +384,7 @@ interface Countable
  */
 final class WeakReference
 {
-    public function __construct() {}
+    private function __construct() {}
 
     /**
      * @template Input of object
@@ -419,7 +419,6 @@ final class WeakMap implements ArrayAccess, Countable, IteratorAggregate
      * @param K $object
      *
      * @pure
-     * @no-named-arguments
      */
     public function offsetExists($object): bool {}
 
@@ -429,22 +428,17 @@ final class WeakMap implements ArrayAccess, Countable, IteratorAggregate
      * @return V
      *
      * @pure
-     * @no-named-arguments
      */
     public function offsetGet($object): mixed {}
 
     /**
      * @param K $object
      * @param V $value
-     *
-     * @no-named-arguments
      */
     public function offsetSet($object, mixed $value): void {}
 
     /**
      * @param K $object
-     *
-     * @no-named-arguments
      */
     public function offsetUnset($object): void {}
 
@@ -657,6 +651,7 @@ final class FiberError extends Error
 }
 
 #[Attribute(Attribute::TARGET_METHOD)]
+#[Mago\AvailableSince(80100)]
 final class ReturnTypeWillChange
 {
     public function __construct() {}
@@ -670,6 +665,7 @@ final class AllowDynamicProperties
 }
 
 #[Attribute(Attribute::TARGET_PARAMETER)]
+#[Mago\AvailableSince(80200)]
 final class SensitiveParameter
 {
     public function __construct() {}
@@ -753,6 +749,8 @@ function func_num_args(): int {}
 function func_get_arg(int $position): mixed {}
 
 /**
+ * @return list<mixed>
+ *
  * @pure
  */
 function func_get_args(): array {}
@@ -864,8 +862,6 @@ function property_exists(object|string $object_or_class, string $property): bool
  * @param string $trait
  *
  * @assert-if-true =trait-string $trait
- *
- * @pure
  */
 function trait_exists(string $trait, bool $autoload = true): bool {}
 
@@ -873,8 +869,6 @@ function trait_exists(string $trait, bool $autoload = true): bool {}
  * @param string $class
  *
  * @assert-if-true =class-string $class
- *
- * @pure
  */
 function class_exists(string $class, bool $autoload = true): bool {}
 
@@ -882,8 +876,6 @@ function class_exists(string $class, bool $autoload = true): bool {}
  * @param string $interface
  *
  * @assert-if-true =interface-string $interface
- *
- * @pure
  */
 function interface_exists(string $interface, bool $autoload = true): bool {}
 
@@ -900,8 +892,6 @@ function function_exists(string $function): bool {}
  * @param string $enum
  *
  * @assert-if-true =enum-string $enum
- *
- * @pure
  */
 #[Mago\AvailableSince(80100)]
 function enum_exists(string $enum, bool $autoload = true): bool {}
@@ -961,17 +951,19 @@ function get_object_vars(object $object): array {}
 
 /**
  * @param object|class-string $object_or_class
- * @return list<non-empty-string>
+ * @return list<non-falsy-string>
  *
  * @pure
  */
 function get_class_methods(object|string $object_or_class): array {}
 
-function trigger_error(string $message, int $error_level = E_USER_NOTICE) {}
+function trigger_error(string $message, int $error_level = E_USER_NOTICE): true {}
 
-function user_error(string $message, int $error_level = E_USER_NOTICE) {}
+function user_error(string $message, int $error_level = E_USER_NOTICE): true {}
 
 /**
+ * @param (callable(int, string, string, int): mixed)|null $callback
+ *
  * @return callable|null
  */
 function set_error_handler(?callable $callback, int $error_levels = E_ALL) {}
@@ -985,6 +977,8 @@ function get_error_handler(): ?callable {}
 function restore_error_handler(): true {}
 
 /**
+ * @param (callable(Throwable): mixed)|null $callback
+ *
  * @return callable|null
  */
 function set_exception_handler(?callable $callback) {}
@@ -1107,6 +1101,7 @@ function get_resources(?string $type = null): array {}
  *
  * @return T
  */
+#[Mago\AvailableSince(80500)]
 function clone(object $object, array $withProperties = []): object {}
 
 function exit(string|int $status = 0): never {}
@@ -1152,31 +1147,21 @@ const DEBUG_BACKTRACE_PROVIDE_OBJECT = 1;
 
 const DEBUG_BACKTRACE_IGNORE_ARGS = 2;
 
-const S_MEMORY = 1;
-
-const S_VARS = 4;
-
-const S_FILES = 8;
-
-const S_INCLUDE = 16;
-
-const S_SQL = 32;
-
-const S_EXECUTOR = 64;
-
-const S_MAIL = 128;
-
-const S_SESSION = 256;
-
-const S_MISC = 2;
-
-const S_INTERNAL = 536870912;
-
-const S_ALL = 511;
-
 const ZEND_THREAD_SAFE = false;
 
 const ZEND_DEBUG_BUILD = false;
+
+/**
+ * @var non-empty-string
+ */
+#[Mago\AvailableSince(80500)]
+const ZEND_VM_KIND = UNKNOWN;
+
+/**
+ * @var non-empty-string
+ */
+#[Mago\AvailableSince(80500)]
+const PHP_BUILD_PROVIDER = UNKNOWN;
 
 const PHP_WINDOWS_VERSION_BUILD = 0;
 
@@ -1204,6 +1189,7 @@ const PHP_WINDOWS_EVENT_CTRL_C = 0;
 
 const PHP_WINDOWS_EVENT_CTRL_BREAK = 1;
 
+#[Mago\AvailableSince(80500)]
 const PHP_BUILD_DATE = PHP_BUILD_DATE;
 
 const PHP_VERSION = PHP_VERSION;
@@ -1260,10 +1246,6 @@ const PHP_SHLIB_SUFFIX = PHP_SHLIB_SUFFIX;
 
 const PHP_EOL = PHP_EOL;
 
-const SUHOSIN_PATCH = 1;
-
-const SUHOSIN_PATCH_VERSION = SUHOSIN_PATCH_VERSION;
-
 const PHP_MAXPATHLEN = 4096;
 
 const PHP_INT_MAX = 9223372036854775807;
@@ -1274,19 +1256,17 @@ const PHP_INT_SIZE = 8;
 
 const PHP_FLOAT_DIG = 15;
 
-const PHP_FLOAT_EPSILON = 2.2204460492503e-16;
+const PHP_FLOAT_EPSILON = 2.220446049250313E-16;
 
-const PHP_FLOAT_MAX = 1.7976931348623e+308;
+const PHP_FLOAT_MAX = 1.7976931348623157E+308;
 
-const PHP_FLOAT_MIN = 2.2250738585072e-308;
-
-const ZEND_MULTIBYTE = 0;
+const PHP_FLOAT_MIN = 2.2250738585072014E-308;
 
 const PHP_OUTPUT_HANDLER_START = 1;
 
-const PHP_OUTPUT_HANDLER_CONT = 2;
+const PHP_OUTPUT_HANDLER_CONT = 0;
 
-const PHP_OUTPUT_HANDLER_END = 4;
+const PHP_OUTPUT_HANDLER_END = 8;
 
 const UPLOAD_ERR_OK = 0;
 
@@ -1310,7 +1290,7 @@ const STDOUT = STDOUT;
 
 const STDERR = STDERR;
 
-#[Mago\AvailableSince(80100)]
+#[Mago\AvailableSince(80000)]
 const PHP_FD_SETSIZE = 1024;
 
 const PHP_OUTPUT_HANDLER_WRITE = 0;
@@ -1335,6 +1315,8 @@ const PHP_OUTPUT_HANDLER_DISABLED = 8192;
 
 const PHP_MANDIR = '/usr/local/php/php/man';
 
+#[Mago\AvailableSince(80400)]
 const PHP_SBINDIR = '/usr/local/sbin';
 
+#[Mago\AvailableSince(80400)]
 const PHP_OUTPUT_HANDLER_PROCESSED = 16384;

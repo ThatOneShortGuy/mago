@@ -23,8 +23,6 @@ use mago_codex::ttype::expander::TypeExpansionOptions;
 use mago_codex::ttype::get_mixed;
 use mago_codex::ttype::template::GenericTemplate;
 use mago_codex::ttype::template::TemplateResult;
-use mago_codex::ttype::template::definition_type_replacer;
-use mago_codex::ttype::template::definition_type_replacer::DefinitionReplacementOptions;
 use mago_codex::ttype::template::inferred_type_replacer;
 use mago_codex::ttype::union::TUnion;
 use mago_codex::ttype::wrap_atomic;
@@ -148,7 +146,11 @@ where
 
     let mut replacements = None;
     for (i, (argument, (template_name, template))) in arguments.iter().zip(&metadata.template_types).enumerate() {
+        let argument_is_the_template = matches!(argument.types.as_ref(), [TAtomic::GenericParameter(parameter)]
+            if parameter.parameter_name == *template_name && parameter.defining_entity == template.defining_entity);
+
         if template.constraint.is_mixed()
+            || argument_is_the_template
             || argument.from_template_fallback()
             || named.variances.as_ref().and_then(|variances| variances.get(i)).is_some_and(|v| v.is_bivariant())
         {
@@ -156,25 +158,22 @@ where
         }
 
         let mut constraint = if template.constraint.has_template_types() {
+            // The arguments go in as they are: a template argument (`Pair<T, Closure(T): void>`)
+            // stands for itself, not for its bound.
             let replacements = replacements.get_or_insert_with(|| {
-                let template_types = metadata
+                let lower_bounds = metadata
                     .template_types
                     .iter()
                     .zip(arguments)
                     .map(|((name, template), argument)| {
-                        (*name, vec![GenericTemplate::new(template.defining_entity, argument.clone())])
+                        (*name, HashMap::from_iter([(template.defining_entity, argument.clone())]))
                     })
                     .collect();
 
-                TemplateResult::new(template_types, HashMap::default())
+                TemplateResult::new(IndexMap::default(), lower_bounds)
             });
 
-            definition_type_replacer::replace(
-                &template.constraint,
-                replacements,
-                context.codebase,
-                DefinitionReplacementOptions::default(),
-            )
+            inferred_type_replacer::replace(&template.constraint, replacements, context.codebase)
         } else {
             template.constraint.clone()
         };

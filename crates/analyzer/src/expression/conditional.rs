@@ -32,12 +32,14 @@ use crate::context::Context;
 use crate::context::block::BlockContext;
 use crate::context::scope::if_scope::IfScope;
 use crate::context::utils::inherit_branch_context_properties;
+use crate::context::utils::inherit_thrown_exceptions;
 use crate::error::AnalysisError;
 use crate::formula::get_formula;
 use crate::formula::negate_or_synthesize;
 use crate::reconciler::assertion_reconciler;
 use crate::reconciler::reconcile_keyed_types;
 use crate::utils::conditional;
+use crate::utils::docblock::docblock_variant;
 use crate::utils::expression::get_cleared_members;
 use crate::utils::expression::is_derived_access_path;
 use crate::utils::symbol_existence::extract_function_constant_existence;
@@ -179,11 +181,15 @@ where
         artifacts,
         &context.settings.algebra_thresholds(),
         context.settings.formula_size_threshold,
-    );
+    )
+    .into_iter()
+    .map(Rc::new)
+    .collect::<Vec<_>>()
+    .into();
 
     if_scope.negated_types = find_satisfying_assignments(
         saturate_clauses(
-            block_context.clauses.iter().map(Rc::deref).chain(if_scope.negated_clauses.iter()),
+            block_context.clauses.iter().chain(if_scope.negated_clauses.iter()).map(Rc::deref),
             &context.settings.algebra_thresholds(),
         )
         .as_slice(),
@@ -198,6 +204,7 @@ where
         &mut conditionally_referenced_variable_ids,
     );
 
+    if_block_context.clauses.clone_from(&conditional_context_clauses);
     if !reconcilable_if_types.is_empty() {
         let mut changed_variable_ids = WordSet::default();
 
@@ -212,6 +219,8 @@ where
             false,
             false,
         );
+
+        BlockContext::retain_unreconciled_clauses(&mut if_block_context.clauses, &changed_variable_ids);
     }
 
     let mut else_block_context = block_context.clone();
@@ -225,7 +234,7 @@ where
     }
 
     else_block_context.clauses = saturate_shared_clauses(
-        else_block_context.clauses.into_iter().chain(if_scope.negated_clauses.iter().cloned().map(Rc::new)),
+        else_block_context.clauses.into_iter().chain(if_scope.negated_clauses.iter().cloned()),
         &context.settings.algebra_thresholds(),
     );
 
@@ -268,6 +277,10 @@ where
     };
 
     if let Some(continuing_context) = continuing_context {
+        // A terminating branch cannot contribute locals, but its exceptions can still escape.
+        inherit_thrown_exceptions(context, block_context, &if_block_context);
+        inherit_thrown_exceptions(context, block_context, &else_block_context);
+
         for (variable_id, variable_type) in &continuing_context.locals {
             block_context.locals.insert(*variable_id, Rc::clone(variable_type));
         }
@@ -472,7 +485,8 @@ where
                     .with_help("Consider removing the `?:` operator and the right-hand side expression.")
                 };
 
-            context.collector.propose_with_code(IssueCode::RedundantCondition, issue, |edits| {
+            let (code, issue) = docblock_variant(IssueCode::RedundantCondition, issue, condition_type.from_docblock());
+            context.collector.propose_with_code(code, issue, |edits| {
                 if let Some(then_expr) = then {
                     // Ternary: `$a ? $b : $c` where $a is always truthy
                     // Delete `$a ?` and `: $c`, keep `$b`
@@ -527,7 +541,8 @@ where
                     .with_help("Consider replacing the entire expression with just the right-hand side.")
                 };
 
-            context.collector.propose_with_code(IssueCode::ImpossibleCondition, issue, |edits| {
+            let (code, issue) = docblock_variant(IssueCode::ImpossibleCondition, issue, condition_type.from_docblock());
+            context.collector.propose_with_code(code, issue, |edits| {
                 // For always-falsy conditions, delete everything before the else expression
                 // This works for both ternary (`$a ? $b : $c`) and elvis (`$a ?: $c`)
                 edits.push(

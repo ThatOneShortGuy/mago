@@ -6,6 +6,7 @@ use mago_word::word;
 
 use mago_bytes::BytesDisplay;
 use mago_codex::ttype::get_mixed;
+use mago_codex::ttype::get_mixed_maybe_from_loop;
 use mago_codex::ttype::get_null;
 use mago_codex::ttype::union::TUnion;
 use mago_reporting::Annotation;
@@ -22,6 +23,7 @@ use crate::artifacts::AnalysisArtifacts;
 use crate::code::IssueCode;
 use crate::context::Context;
 use crate::context::block::BlockContext;
+use crate::context::block_flags::BlockContextFlags;
 use crate::error::AnalysisError;
 use crate::expression::assignment;
 use crate::expression::unary::cast_type_to_string;
@@ -74,7 +76,7 @@ impl<'ast, 'arena> Analyzable<'ast, 'arena> for IndirectVariable<'arena> {
     where
         A: Arena,
     {
-        self.expression.analyze(context, block_context, artifacts)?;
+        analyze_variable_name(self.expression, context, block_context, artifacts)?;
 
         let resulting_type = match artifacts.get_rc_expression_type(&self.expression).cloned() {
             Some(expression_type) => {
@@ -116,7 +118,7 @@ impl<'ast, 'arena> Analyzable<'ast, 'arena> for NestedVariable<'arena> {
     where
         A: Arena,
     {
-        self.variable.analyze(context, block_context, artifacts)?;
+        analyze_variable_name(self.variable, context, block_context, artifacts)?;
 
         let resulting_type = match artifacts.get_rc_expression_type(&self.variable).cloned() {
             Some(expression_type) => {
@@ -147,6 +149,29 @@ impl<'ast, 'arena> Analyzable<'ast, 'arena> for NestedVariable<'arena> {
     }
 }
 
+/// Analyzes the name of `${$name}` or `$$name`, which PHP reads like any other expression, even
+/// under `isset()` or `??`, except as the bare operand of `isset()` or `empty()`.
+fn analyze_variable_name<'ctx, 'ast, 'arena, A, T>(
+    name: &'ast T,
+    context: &mut Context<'ctx, 'arena, A>,
+    block_context: &mut BlockContext<'ctx>,
+    artifacts: &mut AnalysisArtifacts,
+) -> Result<(), AnalysisError>
+where
+    A: Arena,
+    T: Analyzable<'ast, 'arena>,
+{
+    let flags = block_context.flags;
+    block_context.flags.set_inside_isset(flags.contains(BlockContextFlags::QUIET_VARIABLE_NAME));
+    block_context.flags.set_inside_coalesce(false);
+    block_context.flags.remove(BlockContextFlags::QUIET_VARIABLE_NAME);
+    let result = name.analyze(context, block_context, artifacts);
+    block_context.flags.set_inside_isset(flags.inside_isset());
+    block_context.flags.set_inside_coalesce(flags.inside_coalesce());
+
+    result
+}
+
 fn read_variable<'ctx, A>(
     context: &mut Context<'ctx, '_, A>,
     block_context: &mut BlockContext<'ctx>,
@@ -170,6 +195,7 @@ where
                 if !block_context.flags.inside_isset()
                     && !block_context.flags.inside_unset()
                     && !block_context.flags.inside_variable_reference()
+                    && !block_context.flags.has_extracted_variables()
                 {
                     context.collector.report_with_code(
                         IssueCode::PossiblyUndefinedVariable,
@@ -186,7 +212,9 @@ where
                     );
                 }
 
-                Rc::new(get_mixed())
+                Rc::new(get_mixed_maybe_from_loop(
+                    block_context.flags.inside_loop() && block_context.flags.inside_isset(),
+                ))
             } else if block_context.flags.inside_variable_reference() {
                 if !block_context.variables_possibly_in_scope.contains(&variable_atom) {
                     context.collector.report_with_code(
@@ -224,8 +252,10 @@ where
                 Rc::new(get_null())
             } else if block_context.flags.inside_unset() {
                 Rc::new(get_null())
-            } else if block_context.flags.inside_isset() {
-                Rc::new(get_mixed())
+            } else if block_context.flags.inside_isset() || block_context.flags.has_extracted_variables() {
+                Rc::new(get_mixed_maybe_from_loop(
+                    block_context.flags.inside_loop() && block_context.flags.inside_isset(),
+                ))
             } else {
                 let mut issue = Issue::error(format!("Undefined variable: `{variable_name}`.")).with_annotation(
                     Annotation::primary(variable_span)
@@ -270,6 +300,7 @@ where
         && block_context.possibly_undefined_variable_ids.contains(&variable_atom)
         && is_read
         && !block_context.flags.inside_unset()
+        && !block_context.flags.has_extracted_variables()
     {
         context.collector.report_with_code(
             IssueCode::PossiblyUndefinedVariable,

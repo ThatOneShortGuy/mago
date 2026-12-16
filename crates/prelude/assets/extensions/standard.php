@@ -38,39 +38,39 @@ const PHP_URL_QUERY = 6;
 
 const PHP_URL_FRAGMENT = 7;
 
-const M_E = 2.718281828459;
+const M_E = 2.718281828459045;
 
-const M_LOG2E = 1.442695040889;
+const M_LOG2E = 1.4426950408889634;
 
-const M_LOG10E = 0.43429448190325;
+const M_LOG10E = 0.4342944819032518;
 
-const M_LN2 = 0.69314718055995;
+const M_LN2 = 0.6931471805599453;
 
-const M_LN10 = 2.302585092994;
+const M_LN10 = 2.302585092994046;
 
-const M_PI = 3.1415926535898;
+const M_PI = 3.141592653589793;
 
-const M_PI_2 = 1.5707963267949;
+const M_PI_2 = 1.5707963267948966;
 
-const M_PI_4 = 0.78539816339745;
+const M_PI_4 = 0.7853981633974483;
 
-const M_1_PI = 0.31830988618379;
+const M_1_PI = 0.3183098861837907;
 
-const M_2_PI = 0.63661977236758;
+const M_2_PI = 0.6366197723675814;
 
-const M_SQRTPI = 1.7724538509055;
+const M_SQRTPI = 1.772453850905516;
 
-const M_2_SQRTPI = 1.1283791670955;
+const M_2_SQRTPI = 1.1283791670955126;
 
-const M_LNPI = 1.1447298858494;
+const M_LNPI = 1.1447298858494002;
 
-const M_EULER = 0.57721566490153;
+const M_EULER = 0.5772156649015329;
 
-const M_SQRT2 = 1.4142135623731;
+const M_SQRT2 = 1.4142135623730951;
 
-const M_SQRT1_2 = 0.70710678118655;
+const M_SQRT1_2 = 0.7071067811865476;
 
-const M_SQRT3 = 1.7320508075689;
+const M_SQRT3 = 1.7320508075688772;
 
 const INF = (float) INF;
 
@@ -267,6 +267,7 @@ const FILE_NO_DEFAULT_CONTEXT = 16;
  */
 const FILE_TEXT = 0;
 
+#[Deprecated(since: '8.1', message: 'as the constant has no effect')]
 const FILE_BINARY = 0;
 
 const FNM_NOESCAPE = 2;
@@ -463,6 +464,7 @@ const SORT_NUMERIC = 1;
 
 const SORT_STRING = 2;
 
+#[Deprecated(since: '8.6', message: 'use one of the Collator::*sort*() methods instead')]
 const SORT_LOCALE_STRING = 5;
 
 const CASE_LOWER = 0;
@@ -473,21 +475,24 @@ const COUNT_NORMAL = 0;
 
 const COUNT_RECURSIVE = 1;
 
+#[Deprecated(since: '8.3', message: 'as assert_options() is deprecated')]
 const ASSERT_ACTIVE = 1;
 
+#[Deprecated(since: '8.3', message: 'as assert_options() is deprecated')]
 const ASSERT_CALLBACK = 2;
 
+#[Deprecated(since: '8.3', message: 'as assert_options() is deprecated')]
 const ASSERT_BAIL = 3;
 
+#[Deprecated(since: '8.3', message: 'as assert_options() is deprecated')]
 const ASSERT_WARNING = 4;
 
+#[Deprecated(since: '8.3', message: 'as assert_options() is deprecated')]
 const ASSERT_EXCEPTION = 5;
 
 const STREAM_USE_PATH = 1;
 
 const STREAM_IGNORE_URL = 2;
-
-const STREAM_ENFORCE_SAFE_MODE = 4;
 
 const STREAM_REPORT_ERRORS = 8;
 
@@ -561,10 +566,13 @@ const IMAGETYPE_UNKNOWN = 0;
 
 const IMAGETYPE_COUNT = 20;
 
+#[Mago\AvailableSince(80100)]
 const IMAGETYPE_AVIF = 19;
 
+#[Mago\AvailableSince(80500)]
 const IMAGETYPE_HEIF = 20;
 
+#[Mago\AvailableSince(80500)]
 const IMAGETYPE_SVG = 21;
 
 const DNS_A = 1;
@@ -689,8 +697,18 @@ const STREAM_CRYPTO_PROTO_TLSv1_2 = 32;
 
 const STREAM_CRYPTO_PROTO_TLSv1_3 = 64;
 
+#[Mago\AvailableSince(80600)]
+const STREAM_CRYPTO_STATUS_NONE = 0;
+
+#[Mago\AvailableSince(80600)]
+const STREAM_CRYPTO_STATUS_WANT_READ = 1;
+
+#[Mago\AvailableSince(80600)]
+const STREAM_CRYPTO_STATUS_WANT_WRITE = 2;
+
 const MT_RAND_MT19937 = 0;
 
+#[Deprecated(since: '8.3', message: 'as it uses a biased non-standard variant of Mt19937')]
 const MT_RAND_PHP = 1;
 
 const LOG_EMERG = 0;
@@ -759,42 +777,61 @@ const LOG_NOWAIT = 16;
 
 const LOG_PERROR = 32;
 
+#[Mago\AvailableSince(80200)]
 const DECIMAL_POINT = 65536;
 
+#[Mago\AvailableSince(80200)]
 const THOUSANDS_SEP = 65537;
 
+#[Mago\AvailableSince(80200)]
 const GROUPING = 65538;
 
+#[Mago\AvailableSince(80200)]
 const ERA_YEAR = 131117;
 
+#[Mago\AvailableSince(80200)]
 const INT_CURR_SYMBOL = 262144;
 
+#[Mago\AvailableSince(80200)]
 const CURRENCY_SYMBOL = 262145;
 
+#[Mago\AvailableSince(80200)]
 const MON_DECIMAL_POINT = 262146;
 
+#[Mago\AvailableSince(80200)]
 const MON_THOUSANDS_SEP = 262147;
 
+#[Mago\AvailableSince(80200)]
 const MON_GROUPING = 262148;
 
+#[Mago\AvailableSince(80200)]
 const POSITIVE_SIGN = 262149;
 
+#[Mago\AvailableSince(80200)]
 const NEGATIVE_SIGN = 262150;
 
+#[Mago\AvailableSince(80200)]
 const INT_FRAC_DIGITS = 262151;
 
+#[Mago\AvailableSince(80200)]
 const FRAC_DIGITS = 262152;
 
+#[Mago\AvailableSince(80200)]
 const P_CS_PRECEDES = 262153;
 
+#[Mago\AvailableSince(80200)]
 const P_SEP_BY_SPACE = 262154;
 
+#[Mago\AvailableSince(80200)]
 const N_CS_PRECEDES = 262155;
 
+#[Mago\AvailableSince(80200)]
 const N_SEP_BY_SPACE = 262156;
 
+#[Mago\AvailableSince(80200)]
 const P_SIGN_POSN = 262157;
 
+#[Mago\AvailableSince(80200)]
 const N_SIGN_POSN = 262158;
 
 const PASSWORD_DEFAULT = '2y';
@@ -902,8 +939,10 @@ function sapi_windows_generate_ctrl_event(int $event, int $pid = 0): bool {}
  *
  * @template-implements Iterator<TKey, TValue>
  */
-class Generator implements Iterator
+final class Generator implements Iterator
 {
+    private function __construct() {}
+
     /**
      * @return ?TValue
      *
@@ -951,6 +990,9 @@ class Generator implements Iterator
      * @psalm-ignore-nullable-return
      */
     public function throw(Throwable $exception) {}
+
+    #[Mago\AvailableSince(80400)]
+    public function __debugInfo(): array {}
 }
 
 function hex2bin(string $string): string|false {}
@@ -977,6 +1019,9 @@ class php_user_filter
      * @param int &$consumed
      */
     public function filter($in, $out, &$consumed, bool $closing): int {}
+
+    #[Mago\AvailableSince(80600)]
+    public function seek(int $offset, int $whence, int $chain): bool {}
 
     public function onCreate(): bool {}
 
@@ -1045,6 +1090,7 @@ function time_sleep_until(float $timestamp): bool {}
 /**
  * @return false|array{tm_sec: int, tm_min: int, tm_hour: int, tm_mday: int, tm_mon: int, tm_year: int, tm_wday: int, tm_yday: int, unparsed: string}
  */
+#[Deprecated(since: '8.2', message: 'use date_parse_from_format() (for locale-independent parsing), or IntlDateFormatter::parse() (for locale-dependent parsing) instead')]
 function strptime(string $timestamp, string $format): array|false {}
 
 function flush(): void {}
@@ -1136,7 +1182,7 @@ function iptcembed(string $iptc_data, string $filename, int $spool = 0): string|
 /**
  * @param-out ?array $image_info
  *
- * @return false|array{0: int, 1: int, 2: int, 3: string, bits: int, channels: int, mime: string}
+ * @return false|array{0: int, 1: int, 2: int, 3: string, bits?: int, channels?: int, mime: string}
  */
 function getimagesize(string $filename, ?array &$image_info = null): array|false {}
 
@@ -1150,7 +1196,7 @@ function image_type_to_mime_type(int $image_type): string {}
  */
 function image_type_to_extension(int $image_type, bool $include_dot = true): string|false {}
 
-function phpinfo(int $flags = INFO_ALL): bool {}
+function phpinfo(int $flags = INFO_ALL): true {}
 
 /**
  * @pure
@@ -1159,7 +1205,7 @@ function phpinfo(int $flags = INFO_ALL): bool {}
  */
 function phpversion(?string $extension = null): string|false {}
 
-function phpcredits(int $flags = CREDITS_ALL): bool {}
+function phpcredits(int $flags = CREDITS_ALL): true {}
 
 /**
  * @return 'cli'|'phpdbg'|'embed'|'apache'|'apache2handler'|'cgi-fcgi'|'cli-server'|'fpm-fcgi'|'litespeed'|false
@@ -1209,9 +1255,6 @@ function strspn(string $string, string $characters, int $offset = 0, ?int $lengt
  */
 function strcspn(string $string, string $characters, int $offset = 0, ?int $length = null): int {}
 
-/**
- * @pure
- */
 function strtok(string $string, ?string $token = null): string|false {}
 
 /**
@@ -1275,8 +1318,6 @@ function nl2br(string $string, bool $use_xhtml = true): string {}
 
 /**
  * @pure
- *
- * @return ($path is non-empty-string ? non-empty-string : string)
  */
 function basename(string $path, string $suffix = ''): string {}
 
@@ -1290,7 +1331,7 @@ function dirname(string $path, int $levels = 1): string {}
 /**
  * @param 1|2|4|8|15 $flags
  *
- * @return ($flags is 15 ? array{dirname?: string, basename: string, extension?: string, filename: string} : string)
+ * @return ($flags is 15 ? ($path is non-empty-string ? array{dirname: string, basename: string, extension?: string, filename: string} : array{dirname?: string, basename: string, extension?: string, filename: string}) : string)
  */
 function pathinfo(string $path, int $flags = PATHINFO_ALL): array|string {}
 
@@ -1375,6 +1416,7 @@ function substr_compare(
 /**
  * @pure
  */
+#[Deprecated(since: '8.6', message: 'use Collator::compare() instead')]
 function strcoll(string $string1, string $string2): int {}
 
 /**
@@ -1428,7 +1470,7 @@ function lcfirst(string $string): string {}
 function ucwords(string $string, string $separators = " \t\r\n\f\v"): string {}
 
 /**
- * @param string|array<string, string> $from
+ * @param string|array<array-key, scalar|Stringable|null> $from
  *
  * @pure
  */
@@ -1454,12 +1496,14 @@ function addcslashes(string $string, string $characters): string {}
 function rtrim(string $string, string $characters = " \n\r\t\v\0"): string {}
 
 /**
- * @param string|array<string> $search
- * @param string|array<string> $replace
- * @param string|array<string> $subject
+ * @template K of array-key
+ *
+ * @param string|array<scalar|Stringable|null> $search
+ * @param string|array<scalar|Stringable|null> $replace
+ * @param string|array<K, scalar|Stringable|null> $subject
  *
  * @return ($subject is string ? string : (
- *   $subject is array<string> ? array<string> : string|array<string>
+ *   $subject is array ? array<K, string> : string|array<K, string>
  * ))
  *
  * @pure
@@ -1472,12 +1516,14 @@ function str_replace(
 ): array|string {}
 
 /**
- * @param string|array<string> $search
- * @param string|array<string> $replace
- * @param string|array<string> $subject
+ * @template K of array-key
+ *
+ * @param string|array<scalar|Stringable|null> $search
+ * @param string|array<scalar|Stringable|null> $replace
+ * @param string|array<K, scalar|Stringable|null> $subject
  *
  * @return ($subject is string ? string : (
- *   $subject is array<string> ? array<string> : string|array<string>
+ *   $subject is array ? array<K, string> : string|array<K, string>
  * ))
  *
  * @pure
@@ -1536,14 +1582,14 @@ function strip_tags(string $string, string|array|null $allowed_tags = null): str
 function similar_text(string $string1, string $string2, &$percent = null): int {}
 
 /**
- * @return non-empty-list<string>
+ * @return ($limit is int<0, max> ? non-empty-list<string> : list<string>)
  *
  * @pure
  */
 function explode(string $separator, string $string, int $limit = PHP_INT_MAX): array {}
 
 /**
- * @param array<string>|string $separator
+ * @param array<int|string|float|bool|null|Stringable>|string $separator
  * @param array<int|string|float|bool|null|Stringable>|null $array
  *
  * @return (
@@ -1560,32 +1606,25 @@ function explode(string $separator, string $string, int $limit = PHP_INT_MAX): a
 function implode(array|string $separator, ?array $array = null): string {}
 
 /**
- * @param array<string>|string $separator
+ * @param array<int|string|float|bool|null|Stringable>|string $separator
  * @param array<int|string|float|bool|null|Stringable>|null $array
  *
  * @return (
- *     $separator is non-empty-string
- *     ? ($array is non-empty-array
- *         ? ($array is array<literal-string|literal-int>
- *             ? ($separator is literal-string ? non-empty-literal-string : non-empty-string)
- *             : non-empty-string
- *         )
- *         : string)
- *     : ($array is non-empty-array
- *         ? ($array is array<non-empty-literal-string|non-empty-string>
- *             ? ($array is array<non-empty-literal-string> ? non-empty-literal-string : non-empty-string)
- *             : string
- *         )
- *         : string)
+ *     $array is non-empty-array<non-empty-literal-string|literal-int|literal-float>
+ *     ? ($separator is literal-string ? non-empty-literal-string : non-empty-string)
+ *     : ($array is non-empty-array<non-empty-string|int|float>
+ *         ? non-empty-string
+ *         : string
+ *     )
  * )
  *
  * @pure
  */
-function join(array|string $separator = '', ?array $array = null): string {}
+function join(array|string $separator, ?array $array = null): string {}
 
 /**
- * @param string|array<string>|int $locales
- * @param string|array<string> ...$rest
+ * @param string|array<scalar|Stringable|null|resource>|int|null $locales
+ * @param string|array<string>|null ...$rest
  */
 function setlocale(int $category, string|int|array $locales, string|array ...$rest): string|false {}
 
@@ -1620,7 +1659,7 @@ function localeconv(): array {}
  * @template V
  *
  * @param array<K, V> $array
- * @param (callable(V, K): bool) $callback
+ * @param (callable(V, K): mixed) $callback
  *
  * @return V|null
  *
@@ -1634,7 +1673,7 @@ function array_find(array $array, callable $callback): mixed {}
  * @template V
  *
  * @param array<K, V> $array
- * @param (callable(V, K): bool) $callback
+ * @param (callable(V, K): mixed) $callback
  *
  * @return ($array is array{} ? null : K|null)
  *
@@ -1648,7 +1687,7 @@ function array_find_key(array $array, callable $callback): mixed {}
  * @template V
  *
  * @param array<K, V> $array
- * @param (callable(V, K): bool) $callback
+ * @param (callable(V, K): mixed) $callback
  *
  * @since 8.4
  */
@@ -1660,7 +1699,7 @@ function array_any(array $array, callable $callback): bool {}
  * @template V
  *
  * @param array<K, V> $array
- * @param (callable(V, K): bool) $callback
+ * @param (callable(V, K): mixed) $callback
  *
  * @since 8.4
  */
@@ -1672,6 +1711,7 @@ function array_all(array $array, callable $callback): bool {}
  *
  * @since 8.4
  */
+#[Mago\AvailableSince(80400)]
 function http_get_last_response_headers(): ?array {}
 
 /**
@@ -1685,8 +1725,10 @@ function http_clear_last_response_headers(): void {}
  * @param array|null $options
  * @return array<int, array>
  */
+#[Mago\AvailableSince(80400)]
 function request_parse_body(?array $options = null): array {}
 
+#[Mago\AvailableSince(80400)]
 function fpow(float $num, float $exponent): float {}
 
 #[Mago\AvailableSince(80400)]
@@ -1805,10 +1847,14 @@ function fprintf($stream, string $format, mixed ...$values): int {}
  */
 function vfprintf($stream, string $format, array $values): int {}
 
+/**
+ * @param-out int|float|string|null $vars
+ */
 function sscanf(string $string, string $format, mixed &...$vars): array|int|null {}
 
 /**
  * @param resource $stream
+ * @param-out int|float|string|null $vars
  */
 function fscanf($stream, string $format, mixed &...$vars): array|int|false|null {}
 
@@ -1819,21 +1865,29 @@ function parse_url(string $url, int $component = -1): array|string|int|false|nul
 
 /**
  * @pure
+ *
+ * @return ($string is non-empty-string ? non-empty-string : '')
  */
 function urlencode(string $string): string {}
 
 /**
  * @pure
+ *
+ * @return ($string is non-empty-string ? non-empty-string : '')
  */
 function urldecode(string $string): string {}
 
 /**
  * @pure
+ *
+ * @return ($string is non-empty-string ? non-empty-string : '')
  */
 function rawurlencode(string $string): string {}
 
 /**
  * @pure
+ *
+ * @return ($string is non-empty-string ? non-empty-string : '')
  */
 function rawurldecode(string $string): string {}
 
@@ -1895,11 +1949,7 @@ function shell_exec(string $command): string|false|null {}
 
 /**
  * @param array<string>|string $command
- * @param array{
- *   0?: resource|object|array{0: 'pipe', 1: 'r'|'w'}|array{0: 'file', 1: non-empty-string, 2?: 'r'|'w'},
- *   1?: resource|object|array{0: 'pipe', 1: 'r'|'w'}|array{0: 'file', 1: non-empty-string, 2?: 'r'|'w'},
- *   2?: resource|object|array{0: 'pipe', 1: 'r'|'w'}|array{0: 'file', 1: non-empty-string, 2?: 'r'|'w'},
- * } $descriptor_spec
+ * @param array<int, resource|object|array{0: 'pipe', 1: 'r'|'w'}|array{0: 'file', 1: non-empty-string, 2: non-empty-string}|array{0: 'redirect', 1: int}|array{0: 'null'|'socket'|'pty'}> $descriptor_spec
  * @param non-empty-string|null $cwd
  * @param null|array<string, string> $env_vars
  * @param null|array{
@@ -1910,18 +1960,14 @@ function shell_exec(string $command): string|false|null {}
  *   create_new_console?: bool,
  * } $options
  *
- * @param-out array{
- *   0?: resource,
- *   1?: resource,
- *   2?: resource,
- * } $pipes
+ * @param-out array<int, resource> $pipes
  *
  * @return open-resource|false
  */
 function proc_open(
     array|string $command,
     array $descriptor_spec,
-    ?array &$pipes,
+    &$pipes,
     ?string $cwd = null,
     ?array $env_vars = null,
     ?array $options = null,
@@ -2038,7 +2084,7 @@ function floor(int|float $num): float {}
 /**
  * @pure
  */
-function round(int|float $num, int $precision = 0, RoundingMode|int $mode = 0): float {}
+function round(int|float $num, int $precision = 0, RoundingMode|int $mode = PHP_ROUND_HALF_UP): float {}
 
 /**
  * @pure
@@ -2283,7 +2329,7 @@ function microtime(bool $as_float = false): string|float {}
 
 /**
  * @return ($as_float is true ? float : (
- *   $ast_float is false ? array{sec: int, usec: int, minuteswest: int, dsttime: int} : array{sec: int, usec: int, minuteswest: int, dsttime: int}|float
+ *   $as_float is false ? array{sec: int, usec: int, minuteswest: int, dsttime: int} : array{sec: int, usec: int, minuteswest: int, dsttime: int}|float
  * ))
  */
 function gettimeofday(bool $as_float = false): array|float {}
@@ -2320,6 +2366,7 @@ function get_cfg_var(string $option): array|string|false {}
 /**
  * @deprecated
  */
+#[Mago\AvailableUntil(70499)]
 function get_magic_quotes_runtime(): int {}
 
 function error_log(
@@ -2347,6 +2394,7 @@ function floatval(mixed $value): float {}
 /**
  * @pure
  */
+#[Deprecated(since: '8.6', message: 'use floatval() instead')]
 function doubleval(mixed $value): float {}
 
 function strval(mixed $value): string {}
@@ -2397,6 +2445,7 @@ function is_bool(mixed $value): bool {}
  *
  * @pure
  */
+#[Deprecated(since: '8.6', message: 'use is_int() instead')]
 function is_long(mixed $value): bool {}
 
 /**
@@ -2424,6 +2473,7 @@ function is_int(mixed $value): bool {}
  *
  * @pure
  */
+#[Deprecated(since: '8.6', message: 'use is_int() instead')]
 function is_integer(mixed $value): bool {}
 
 /**
@@ -2433,6 +2483,7 @@ function is_integer(mixed $value): bool {}
  *
  * @pure
  */
+#[Deprecated(since: '8.6', message: 'use is_float() instead')]
 function is_double(mixed $value): bool {}
 
 /**
@@ -2443,6 +2494,7 @@ function is_double(mixed $value): bool {}
  * @pure
  * @deprecated
  */
+#[Mago\AvailableUntil(70499)]
 function is_real(mixed $var): bool {}
 
 /**
@@ -2479,7 +2531,7 @@ function is_array(mixed $value): bool {}
  *
  * @assert-if-true list<V> $array
  *
- * @return ($array is list<V> ? true : false)
+ * @return ($array is list<V> ? true : ($array is array{} ? true : false))
  *
  * @pure
  */
@@ -2489,7 +2541,7 @@ function array_is_list(array $array): bool {}
 /**
  * @assert-if-true iterable $value
  *
- * @return ($values is iterable ? true : false)
+ * @return ($value is iterable ? true : false)
  *
  * @pure
  */
@@ -2663,6 +2715,7 @@ function fsync($stream): bool {}
 /**
  * @param resource $stream
  */
+#[Mago\AvailableSince(80100)]
 function fdatasync($stream): bool {}
 
 /**
@@ -2805,7 +2858,7 @@ function register_shutdown_function(callable $callback, mixed ...$args): void {}
 /**
  * @param (callable(mixed...)) $callback
  */
-function register_tick_function(callable $callback, mixed ...$args): bool {}
+function register_tick_function(callable $callback, mixed ...$args): true {}
 
 function unregister_tick_function(callable $callback): void {}
 
@@ -2820,7 +2873,7 @@ function highlight_file(string $filename, bool $return = false): string|bool {}
 function show_source(string $filename, bool $return = false): string|bool {}
 
 /**
- * @return ($return is true ? string|false : bool)
+ * @return ($return is true ? string : true)
  */
 function highlight_string(string $string, bool $return = false): string|bool {}
 
@@ -2835,6 +2888,9 @@ function hrtime(bool $as_number = false): array|int|float|false {}
 
 function php_strip_whitespace(string $filename): string {}
 
+/**
+ * @return ($option is 'date.timezone'|'default_socket_timeout'|'max_execution_time'|'max_input_time'|'memory_limit'|'precision' ? string : string|false)
+ */
 function ini_get(string $option): string|false {}
 
 /**
@@ -2865,28 +2921,15 @@ function setcookie(
     bool $httponly = false,
 ): bool {}
 
-/**
- * @param string $value
- * @param int $expires_or_options
- * @param string $path
- * @param string $domain
- * @param bool $secure
- * @param bool $httponly
- */
 function setrawcookie(
     string $name,
-    $value = '',
-    $expires_or_options = 0,
-    $path = '',
-    $domain = '',
-    $secure = false,
-    $httponly = false,
+    string $value = '',
+    array|int $expires_or_options = 0,
+    string $path = '',
+    string $domain = '',
+    bool $secure = false,
+    bool $httponly = false,
 ): bool {}
-
-/**
- * @param string $value
- */
-function setrawcookie(string $name, $value = '', array $options = []): bool {}
 
 function header(string $header, bool $replace = true, int $response_code = 0): void {}
 
@@ -2904,14 +2947,14 @@ function headers_sent(&$filename = null, &$line = null): bool {}
 function headers_list(): array {}
 
 /**
- * @return array<string, string>|false
+ * @return array<string, string>
  */
-function apache_request_headers(): false|array {}
+function apache_request_headers(): array {}
 
 /**
- * @return array<string, string>|false
+ * @return array<string, string>
  */
-function getallheaders(): false|array {}
+function getallheaders(): array {}
 
 /**
  * @return 0|1
@@ -2986,8 +3029,10 @@ function dns_get_mx(string $hostname, &$hosts, &$weights = null): bool {}
 function getmxrr(string $hostname, &$hosts, &$weights = null): bool {}
 
 /**
- * @param-out array $authoritative_name_servers
- * @param-out array $additional_records
+ * @param-out list<array<string, mixed>> $authoritative_name_servers
+ * @param-out list<array<string, mixed>> $additional_records
+ *
+ * @return list<array<string, mixed>>|false
  */
 function dns_get_record(
     string $hostname,
@@ -3028,7 +3073,7 @@ function stream_context_create(?array $options = null, ?array $params = null): m
 /**
  * @param resource $context
  */
-function stream_context_set_params($context, array $params): bool {}
+function stream_context_set_params($context, array $params): true {}
 
 /**
  * @param resource $context
@@ -3045,16 +3090,18 @@ function stream_context_set_option(
     array|string $wrapper_or_options,
     ?string $option_name = null,
     mixed $value = UNKNOWN,
-): bool {}
+): true {}
 
 /**
  * @param resource $context
  */
 #[Mago\AvailableSince(80300)]
-function stream_context_set_options($context, array $options): bool {}
+function stream_context_set_options($context, array $options): true {}
 
 /**
  * @param resource $stream_or_context
+ *
+ * @return array<string, array<string, mixed>>
  */
 function stream_context_get_options($stream_or_context): array {}
 
@@ -3160,6 +3207,12 @@ function stream_socket_enable_crypto(
 /**
  * @param resource $stream
  */
+#[Mago\AvailableSince(80600)]
+function stream_socket_get_crypto_status($stream): int {}
+
+/**
+ * @param resource $stream
+ */
 function stream_socket_shutdown($stream, int $mode): bool {}
 
 /**
@@ -3248,18 +3301,20 @@ function socket_set_blocking($stream, bool $enable): bool {}
  * @param resource $stream
  *
  * @return array{
- *   timed_out: bool,
- *   blocked: bool,
- *   eof: bool,
+ *   timed_out?: bool,
+ *   blocked?: bool,
+ *   eof?: bool,
  *   unread_bytes: int,
  *   stream_type: string,
  *   wrapper_type?: string,
- *   wrapper_data: mixed,
+ *   wrapper_data?: mixed,
  *   mode: string,
  *   seekable: bool,
- *   uri: string,
- *   crypto: array,
- *   mediatype: string,
+ *   uri?: string,
+ *   crypto?: array{cipher_bits: int, cipher_name: string, cipher_version: string, protocol: string},
+ *   mediatype?: string,
+ *   charset?: string,
+ *   base64?: bool,
  * }
  */
 function stream_get_meta_data($stream): array {}
@@ -3312,6 +3367,23 @@ function socket_set_timeout($stream, int $seconds, int $microseconds = 0): bool 
 
 /**
  * @param resource $stream
+ *
+ * @return array{
+ *   timed_out?: bool,
+ *   blocked?: bool,
+ *   eof?: bool,
+ *   unread_bytes: int,
+ *   stream_type: string,
+ *   wrapper_type?: string,
+ *   wrapper_data?: mixed,
+ *   mode: string,
+ *   seekable: bool,
+ *   uri?: string,
+ *   crypto?: array{cipher_bits: int, cipher_name: string, cipher_version: string, protocol: string},
+ *   mediatype?: string,
+ *   charset?: string,
+ *   base64?: bool,
+ * }
  */
 function socket_get_status($stream): array {}
 
@@ -3434,11 +3506,6 @@ function readdir($dir_handle = null): string|false {}
 function dir(string $directory, $context = null): Directory|false {}
 
 /**
- * @param null|resource $context
- */
-function getdir(string $directory, $context = null): Directory|false {}
-
-/**
  * @param resource|null $context
  *
  * @return list<non-empty-string>|false
@@ -3450,14 +3517,8 @@ function scandir(string $directory, int $sorting_order = 0, $context = null): ar
  */
 function glob(string $pattern, int $flags = 0): array|false {}
 
-/**
- * @return int<1750595956, max>|false
- */
 function fileatime(string $filename): int|false {}
 
-/**
- * @return int<1750595956, max>|false
- */
 function filectime(string $filename): int|false {}
 
 /**
@@ -3470,9 +3531,6 @@ function filegroup(string $filename): int|false {}
  */
 function fileinode(string $filename): int|false {}
 
-/**
- * @return int<1750595956, max>|false
- */
 function filemtime(string $filename): int|false {}
 
 /**
@@ -3495,20 +3553,44 @@ function filesize(string $filename): int|false {}
  */
 function filetype(string $filename): string|false {}
 
+/**
+ * @assert-if-true =non-empty-string|Stringable $filename
+ */
 function file_exists(string $filename): bool {}
 
+/**
+ * @assert-if-true =non-empty-string|Stringable $filename
+ */
 function is_writable(string $filename): bool {}
 
+/**
+ * @assert-if-true =non-empty-string|Stringable $filename
+ */
 function is_writeable(string $filename): bool {}
 
+/**
+ * @assert-if-true =non-empty-string|Stringable $filename
+ */
 function is_readable(string $filename): bool {}
 
+/**
+ * @assert-if-true =non-empty-string|Stringable $filename
+ */
 function is_executable(string $filename): bool {}
 
+/**
+ * @assert-if-true =non-empty-string|Stringable $filename
+ */
 function is_file(string $filename): bool {}
 
+/**
+ * @assert-if-true =non-empty-string|Stringable $filename
+ */
 function is_dir(string $filename): bool {}
 
+/**
+ * @assert-if-true =non-empty-string|Stringable $filename
+ */
 function is_link(string $filename): bool {}
 
 /**
@@ -3607,6 +3689,9 @@ function mail(
 ): bool {}
 
 function openlog(string $prefix, int $flags, int $facility): bool {}
+
+#[Mago\AvailableSince(80600)]
+const ARRAY_FILTER_USE_VALUE = 0;
 
 const ARRAY_FILTER_USE_BOTH = 1;
 
@@ -3760,13 +3845,12 @@ function array_pad(array $array, int $length, mixed $value): array {}
 function array_flip(array $array): array {}
 
 /**
- *
+ * @template K of array-key
  * @template V
  *
- * @param array<string, V> $array
- * @param int $case
+ * @param array<K, V> $array
  *
- * @return ($array is non-empty-array|non-empty-list ? non-empty-array<string, V> : array<string, V>)
+ * @return ($array is non-empty-array|non-empty-list ? non-empty-array<(K is int ? int : string), V> : array<(K is int ? int : string), V>)
  *
  * @pure
  */
@@ -3872,16 +3956,18 @@ function array_diff_key(array $array, array ...$arrays): array {}
 function array_diff_assoc(array $array, array ...$arrays): array {}
 
 /**
- * @param array<numeric> $array
+ * @param array<numeric|bool|null|GMP> $array
  *
- * @return ($array is array<int> ? int : ($array is array<float> ? float : int|float))
+ * @return ($array is array<int|bool|null> ? int : ($array is array<float> ? float : int|float))
  *
  * @pure
  */
 function array_sum(array $array): int|float {}
 
 /**
- * @param array<int|float> $array
+ * @param array<numeric|bool|null|GMP> $array
+ *
+ * @return ($array is array<true> ? 1 : ($array is array<bool> ? 0|1 : ($array is array<int|bool|null> ? int : ($array is array<float> ? float : int|float))))
  *
  * @pure
  */
@@ -3892,7 +3978,7 @@ function array_product(array $array): int|float {}
  * @template V
  *
  * @param array<K, V> $array
- * @param null|(callable(V, K): bool)|(callable(V): bool)|(callable(K): bool) $callback
+ * @param null|(callable(V, K): mixed)|(callable(V): mixed)|(callable(K): mixed) $callback
  *
  * @return array<K, V>
  */
@@ -3992,6 +4078,12 @@ function array_key_last(array $array): string|int|null {}
 function array_last(array $array): mixed {}
 
 /**
+ * @template V
+ *
+ * @param object|array<array-key, V> $array
+ *
+ * @return ($array is object ? mixed : (V|false))
+ *
  * @pure
  */
 function pos(object|array $array): mixed {}
@@ -4004,13 +4096,9 @@ function pos(object|array $array): mixed {}
 function sizeof(Countable|array $value, int $mode = COUNT_NORMAL): int {}
 
 /**
- * @template K as array-key
- * @template V
- *
- * @param K $key
- * @param array<K, V> $array
+ * @pure
  */
-function key_exists($key, array $array): bool {}
+function key_exists(string|int|float|bool $key, array $array): bool {}
 
 /**
  * @assert truthy $assertion
@@ -4091,7 +4179,7 @@ function realpath_cache_size(): int {}
 function get_mangled_object_vars(object $object): array {}
 
 /**
- * @return non-empty-string
+ * @return non-falsy-string
  *
  * @pure
  */
@@ -4352,22 +4440,24 @@ function shuffle(array &$array): true {}
 function count(Countable|array $value, int $mode = COUNT_NORMAL): int {}
 
 /**
- * @template T
+ * @template K
+ * @template V
  *
- * @param object|array<T> $array
- * @param-out ($array is object ? object : ($array is list<T> ? list<T> : array<array-key, T>)) $array
+ * @param object|array<K, V> $array
+ * @param-out ($array is object ? object : ($array is list<V> ? list<V> : array<K, V>)) $array
  *
- * @return ($array is non-empty-array|non-empty-list ? T : false)
+ * @return ($array is non-empty-array|non-empty-list ? V : false)
  */
 function end(object|array &$array): mixed {}
 
 /**
- * @template T
+ * @template K
+ * @template V
  *
- * @param object|array<T> $array
- * @param-out ($array is object ? object : ($array is list<T> ? list<T> : array<array-key, T>)) $array
+ * @param object|array<K, V> $array
+ * @param-out ($array is object ? object : ($array is list<V> ? list<V> : array<K, V>)) $array
  *
- * @return T|false
+ * @return V|false
  */
 function prev(object|array &$array): mixed {}
 
@@ -4440,11 +4530,11 @@ function min(mixed $value, mixed ...$values): mixed {}
 function max(mixed $value, mixed ...$values): mixed {}
 
 /**
- * Restrict `$num` to the inclusive range `[$min, $max]`.
+ * Restrict `$value` to the inclusive range `[$min, $max]`.
  *
- * @template T of int|float
+ * @template T
  *
- * @param T $num
+ * @param T $value
  * @param T $min
  * @param T $max
  *
@@ -4453,7 +4543,7 @@ function max(mixed $value, mixed ...$values): mixed {}
  * @pure
  */
 #[Mago\AvailableSince(80600)]
-function clamp(int|float $num, int|float $min, int|float $max): int|float {}
+function clamp(mixed $value, mixed $min, mixed $max): mixed {}
 
 /**
  * @template T
@@ -4554,7 +4644,7 @@ function array_shift(array &$array): mixed {}
  *
  * @param array<K, V> $array
  *
- * @return ($array is list<V> ? ($preserve_keys is true ? array<int, V> : list<V>) : array<K, V>) $array
+ * @return ($preserve_keys is true ? array<K, V> : ($array is array<string, mixed> ? array<K, V> : ($array is array<int, mixed> ? list<V> : array<K, V>)))
  *
  * @pure
  */
@@ -4573,7 +4663,7 @@ function array_slice(array $array, int $offset, ?int $length = null, bool $prese
 function array_merge(array ...$arrays): array {}
 
 /**
- * @param (callable(string, null|int): string)|null $callback
+ * @param (callable(string, int): (string|false|true|int|float|Stringable|null|resource))|null $callback
  */
 function ob_start(?callable $callback = null, int $chunk_size = 0, int $flags = PHP_OUTPUT_HANDLER_STDFLAGS): bool {}
 
@@ -4623,7 +4713,7 @@ function closelog(): true {}
 /**
  * @param (callable(): void) $callback
  */
-function header_register_callback(callable $callback): bool {}
+function header_register_callback(callable $callback): true {}
 
 /**
  * @param-out ?array $image_info
@@ -4633,8 +4723,8 @@ function header_register_callback(callable $callback): bool {}
  *  1: int,
  *  2: int,
  *  3: string,
- *  bits: int,
- *  channels: int,
+ *  bits?: int,
+ *  channels?: int,
  *  mime: string
  * }
  */
@@ -4645,9 +4735,139 @@ function getimagesizefromstring(string $string, ?array &$image_info = null): arr
  */
 function stream_set_chunk_size($stream, int $size): int {}
 
+#[Mago\AvailableSince(80600)]
+enum StreamErrorCode implements UnitEnum
+{
+    case None;
+    case Generic;
+    case ReadFailed;
+    case WriteFailed;
+    case SeekFailed;
+    case SeekNotSupported;
+    case FlushFailed;
+    case TruncateFailed;
+    case ConnectFailed;
+    case BindFailed;
+    case ListenFailed;
+    case AcceptFailed;
+    case NotWritable;
+    case NotReadable;
+    case Disabled;
+    case NotFound;
+    case PermissionDenied;
+    case AlreadyExists;
+    case InvalidPath;
+    case PathTooLong;
+    case OpenFailed;
+    case CreateFailed;
+    case DupFailed;
+    case UnlinkFailed;
+    case RenameFailed;
+    case MkdirFailed;
+    case RmdirFailed;
+    case StatFailed;
+    case MetaFailed;
+    case ChmodFailed;
+    case ChownFailed;
+    case CopyFailed;
+    case TouchFailed;
+    case InvalidMode;
+    case InvalidMeta;
+    case ModeNotSupported;
+    case Readonly;
+    case RecursionDetected;
+    case NotImplemented;
+    case NoOpener;
+    case PersistentNotSupported;
+    case WrapperNotFound;
+    case WrapperDisabled;
+    case ProtocolUnsupported;
+    case WrapperRegistrationFailed;
+    case WrapperUnregistrationFailed;
+    case WrapperRestorationFailed;
+    case FilterNotFound;
+    case FilterFailed;
+    case CastFailed;
+    case CastNotSupported;
+    case MakeSeekableFailed;
+    case BufferedDataLost;
+    case NetworkSendFailed;
+    case NetworkRecvFailed;
+    case SslNotSupported;
+    case ResumptionFailed;
+    case SocketPathTooLong;
+    case OobNotSupported;
+    case ProtocolError;
+    case InvalidUrl;
+    case InvalidResponse;
+    case InvalidHeader;
+    case InvalidParam;
+    case RedirectLimit;
+    case AuthFailed;
+    case TimeOut;
+    case ArchivingFailed;
+    case EncodingFailed;
+    case DecodingFailed;
+    case InvalidFormat;
+    case AllocationFailed;
+    case TemporaryFileFailed;
+    case LockFailed;
+    case LockNotSupported;
+    case UserspaceNotImplemented;
+    case UserspaceInvalidReturn;
+    case UserspaceCallFailed;
+}
+
+#[Mago\AvailableSince(80600)]
+enum StreamErrorMode implements UnitEnum
+{
+    case Error;
+    case Exception;
+    case Silent;
+}
+
+#[Mago\AvailableSince(80600)]
+enum StreamErrorStore implements UnitEnum
+{
+    case Auto;
+    case None;
+    case NonTerminating;
+    case Terminating;
+    case All;
+}
+
+#[Mago\AvailableSince(80600)]
+final readonly class StreamError
+{
+    public StreamErrorCode $code;
+    public string $message;
+    public string $wrapperName;
+    public int $severity;
+    public bool $terminating;
+}
+
+#[Mago\AvailableSince(80600)]
+class StreamException extends Exception
+{
+    /**
+     * @return array<int, StreamError>
+     */
+    public function getErrors(): array {}
+}
+
+/**
+ * @return array<int, StreamError>
+ */
+#[Mago\AvailableSince(80600)]
+function stream_last_errors(): array {}
+
+#[Mago\AvailableSince(80600)]
+function stream_clear_errors(): void {}
+
 /**
  * @pure
  */
+#[Deprecated(since: '8.6', message: 'use a userland phonetic matching library instead')]
 function metaphone(string $string, int $max_phonemes = 0): string {}
 
 /**
@@ -4686,8 +4906,6 @@ function array_walk(object|array &$array, callable $callback, mixed $arg = null)
 function array_walk_recursive(object|array &$array, callable $callback, mixed $arg = null): true {}
 
 /**
- * @param array<string, mixed> $array
- *
  * @return int<0, max>
  */
 function extract(array $array, int $flags = EXTR_OVERWRITE, string $prefix = ''): int {}
@@ -4726,7 +4944,7 @@ function range(string|int|float $start, string|int|float $end, int|float $step =
 /**
  * @pure
  */
-function array_multisort(array &$array, array|int &...$rest): bool {}
+function array_multisort(array &$array, array|int &...$rest): true {}
 
 /**
  * @template K of array-key

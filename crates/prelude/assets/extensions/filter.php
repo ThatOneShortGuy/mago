@@ -69,7 +69,7 @@ const FILTER_VALIDATE_INT = 257;
 #[Mago\AvailableSince(80000)]
 const FILTER_VALIDATE_BOOLEAN = 258;
 
-#[Mago\AvailableSince(80100)]
+#[Mago\AvailableSince(80000)]
 const FILTER_VALIDATE_BOOL = 258;
 
 const FILTER_VALIDATE_FLOAT = 259;
@@ -160,4 +160,5 @@ const FILTER_FLAG_HOSTNAME = 1048576;
 
 const FILTER_FLAG_EMAIL_UNICODE = 1048576;
 
+#[Mago\AvailableSince(80200)]
 const FILTER_FLAG_GLOBAL_RANGE = 536870912;

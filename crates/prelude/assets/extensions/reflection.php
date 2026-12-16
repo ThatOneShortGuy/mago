@@ -94,6 +94,7 @@ final class ReflectionGenerator
     /**
      * @pure
      */
+    #[Mago\AvailableSince(80400)]
     public function isClosed(): bool {}
 }
 
@@ -276,12 +277,14 @@ class ReflectionAttribute implements Reflector
      *
      * @readonly
      */
+    #[Mago\AvailableSince(80400)]
     public string $name;
 
     public const IS_INSTANCEOF = 2;
 
     private function __construct() {}
 
+    #[Mago\AvailableSince(80100)]
     public function __toString(): string {}
 
     /**
@@ -290,6 +293,24 @@ class ReflectionAttribute implements Reflector
      * @pure
      */
     public function getName(): string {}
+
+    /**
+     * @pure
+     */
+    #[Mago\AvailableSince(80600)]
+    public function inNamespace(): bool {}
+
+    /**
+     * @pure
+     */
+    #[Mago\AvailableSince(80600)]
+    public function getNamespaceName(): string {}
+
+    /**
+     * @pure
+     */
+    #[Mago\AvailableSince(80600)]
+    public function getShortName(): string {}
 
     /**
      * @pure
@@ -332,18 +353,14 @@ class ReflectionClassConstant implements Reflector
      */
     public string $class;
 
-    /**
-     * @readonly
-     */
-    public bool $isFinal;
-
     public const IS_PUBLIC = 1;
 
     public const IS_PROTECTED = 2;
 
     public const IS_PRIVATE = 4;
 
-    public const IS_FINAL = 5;
+    #[Mago\AvailableSince(80100)]
+    public const IS_FINAL = 32;
 
     /**
      * @param class-string<T>|T $class
@@ -395,7 +412,7 @@ class ReflectionClassConstant implements Reflector
     public function __toString(): string {}
 
     /**
-     * @template A
+     * @template A of object
      *
      * @param class-string<A>|null $name
      * @param int $flags
@@ -451,11 +468,13 @@ enum PropertyHookType: string
  */
 class ReflectionProperty implements Reflector
 {
-    #[Mago\AvailableSince(80400)]
+    #[Mago\AvailableSince(80500)]
     public function getMangledName(): string {}
 
+    #[Mago\AvailableSince(80400)]
     public const IS_ABSTRACT = 64;
 
+    #[Mago\AvailableSince(80400)]
     public const IS_VIRTUAL = 512;
 
     public const IS_STATIC = 16;
@@ -466,12 +485,16 @@ class ReflectionProperty implements Reflector
 
     public const IS_PRIVATE = 4;
 
+    #[Mago\AvailableSince(80100)]
     public const IS_READONLY = 128;
 
+    #[Mago\AvailableSince(80400)]
     public const IS_PROTECTED_SET = 2048;
 
+    #[Mago\AvailableSince(80400)]
     public const IS_PRIVATE_SET = 4096;
 
+    #[Mago\AvailableSince(80400)]
     public const IS_FINAL = 32;
 
     /**
@@ -587,7 +610,7 @@ class ReflectionProperty implements Reflector
     public function getDefaultValue(): mixed {}
 
     /**
-     * @template A
+     * @template A of object
      *
      * @param class-string<A>|null $name
      * @param int $flags
@@ -646,26 +669,29 @@ class ReflectionProperty implements Reflector
     #[Mago\AvailableSince(80400)]
     public function skipLazyInitialization(object $object): void {}
 
+    #[Mago\AvailableSince(80400)]
     public function isDynamic(): bool {}
 
+    #[Mago\AvailableSince(80400)]
     public function isFinal(): bool {}
 
     /**
      * @param T $object
      */
+    #[Mago\AvailableSince(80400)]
     public function isLazy(object $object): bool {}
 
     /**
      * @param T $object
      */
     #[Mago\AvailableSince(80600)]
-    public function isReadable(?object $object = null): bool {}
+    public function isReadable(?string $scope, ?object $object = null): bool {}
 
     /**
      * @param T $object
      */
     #[Mago\AvailableSince(80600)]
-    public function isWriteable(?object $object = null): bool {}
+    public function isWritable(?string $scope, ?object $object = null): bool {}
 }
 
 final class ReflectionReference
@@ -682,8 +708,8 @@ final class ReflectionReference
     private function __clone(): void {}
 }
 
-#[Mago\AvailableSince(80500)]
-final class ReflectionConstant implements Reflector
+#[Mago\AvailableSince(80400)]
+class ReflectionConstant implements Reflector
 {
     #[Mago\AvailableSince(80500)]
     public function getFileName(): string|false {}
@@ -708,6 +734,9 @@ final class ReflectionConstant implements Reflector
     public function __construct(string $name) {}
 
     public function getName(): string {}
+
+    #[Mago\AvailableSince(80600)]
+    public function inNamespace(): bool {}
 
     public function getNamespaceName(): string {}
 
@@ -735,6 +764,12 @@ class ReflectionParameter implements Reflector
     public function __construct(string|array|object $function, string|int $param) {}
 
     public function __toString(): string {}
+
+    /**
+     * @pure
+     */
+    #[Mago\AvailableSince(80600)]
+    public function getDocComment(): string|false {}
 
     /**
      * @pure
@@ -848,7 +883,7 @@ class ReflectionParameter implements Reflector
     public function isPromoted(): bool {}
 
     /**
-     * @template A
+     * @template A of object
      *
      * @param class-string<A>|null $name
      * @param int $flags
@@ -916,7 +951,6 @@ abstract class ReflectionFunctionAbstract implements Reflector
     /**
      * @pure
      */
-    #[Mago\AvailableSince(80100)]
     public function getClosureCalledClass(): ?ReflectionClass {}
 
     /**
@@ -965,7 +999,7 @@ abstract class ReflectionFunctionAbstract implements Reflector
     public function getNumberOfRequiredParameters(): int {}
 
     /**
-     * @return ReflectionParameter[]
+     * @return list<ReflectionParameter>
      *
      * @pure
      */
@@ -1002,7 +1036,7 @@ abstract class ReflectionFunctionAbstract implements Reflector
     public function hasReturnType(): bool {}
 
     /**
-     * @template A
+     * @template A of object
      *
      * @param class-string<A>|null $name
      *
@@ -1033,6 +1067,7 @@ abstract class ReflectionFunctionAbstract implements Reflector
     /**
      * @pure
      */
+    #[Mago\AvailableSince(80100)]
     public function isStatic(): bool {}
 
     public function __toString(): string {}
@@ -1074,6 +1109,7 @@ class ReflectionFunction extends ReflectionFunctionAbstract
     /**
      * @pure
      */
+    #[Mago\AvailableSince(80200)]
     public function isAnonymous(): bool {}
 }
 
@@ -1203,7 +1239,7 @@ class ReflectionMethod extends ReflectionFunctionAbstract
     /**
      * @pure
      */
-    #[Mago\AvailableSince(80100)]
+    #[Mago\AvailableSince(80200)]
     public function hasPrototype(): bool {}
 
     #[Mago\AvailableSince(80300)]
@@ -1226,11 +1262,14 @@ class ReflectionClass implements Reflector
 
     public const IS_FINAL = 32;
 
+    #[Mago\AvailableSince(80200)]
     public const IS_READONLY = 65536;
 
-    public const int SKIP_INITIALIZATION_ON_SERIALIZE = 0;
+    #[Mago\AvailableSince(80400)]
+    public const int SKIP_INITIALIZATION_ON_SERIALIZE = 8;
 
-    public const int SKIP_DESTRUCTOR = 0;
+    #[Mago\AvailableSince(80400)]
+    public const int SKIP_DESTRUCTOR = 16;
 
     /**
      * @param class-string<T>|T $objectOrClass
@@ -1438,7 +1477,7 @@ class ReflectionClass implements Reflector
     /**
      * @pure
      *
-     * @assert-if-true T $object
+     * @assert-if-true =T $object
      */
     public function isInstance(object $object): bool {}
 
@@ -1531,7 +1570,7 @@ class ReflectionClass implements Reflector
     public function getShortName(): string {}
 
     /**
-     * @template A
+     * @template A of object
      *
      * @param class-string<A>|null $name
      *
@@ -1549,6 +1588,9 @@ class ReflectionClass implements Reflector
     #[Mago\AvailableSince(80100)]
     public function isEnum(): bool {}
 
+    /**
+     * @return T
+     */
     #[Mago\AvailableSince(80400)]
     public function newLazyGhost(callable $initializer, int $options = 0): object {}
 
@@ -1616,6 +1658,8 @@ class ReflectionObject extends ReflectionClass
 #[Mago\AvailableSince(80100)]
 class ReflectionEnum extends ReflectionClass
 {
+    public function __construct(object|string $objectOrClass) {}
+
     public function hasCase(string $name): bool {}
 
     /**
@@ -1626,7 +1670,7 @@ class ReflectionEnum extends ReflectionClass
     /**
      * @throws ReflectionException
      */
-    public function getCase(string $name): static {}
+    public function getCase(string $name): ReflectionEnumUnitCase {}
 
     /**
      * @pure

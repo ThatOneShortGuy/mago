@@ -37,8 +37,9 @@ impl FunctionReturnTypeProvider for RandProvider {
         context: &ProviderContext<'_, '_, '_>,
         invocation: &InvocationInfo<'_, '_, '_>,
     ) -> Option<TUnion> {
+        // With no bounds both shift a 32-bit Mersenne Twister output right by one.
         if invocation.has_no_arguments() {
-            return Some(get_int_range(Some(0), None));
+            return Some(get_int_range(Some(0), Some(i64::from(i32::MAX))));
         }
 
         let min_argument = invocation.get_argument(0, &[b"min"])?;
@@ -51,6 +52,20 @@ impl FunctionReturnTypeProvider for RandProvider {
 
         let minimum_value = min_argument_integer.get_minimum_value()?;
         let maximum_value = max_argument_integer.get_maximum_value();
+
+        if let Some(maximum_value) = maximum_value
+            && maximum_value < minimum_value
+        {
+            // `rand()` swaps bounds given in the wrong order; `mt_rand()` throws.
+            if !invocation.function_name().eq_ignore_ascii_case("rand") {
+                return None;
+            }
+
+            let lowest = max_argument_integer.get_minimum_value()?;
+            let highest = min_argument_integer.get_maximum_value()?;
+
+            return Some(get_int_range(Some(lowest.min(minimum_value)), Some(highest.max(maximum_value))));
+        }
 
         Some(get_int_range(Some(minimum_value), maximum_value))
     }

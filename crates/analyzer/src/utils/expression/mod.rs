@@ -14,7 +14,9 @@ use mago_names::ResolvedNames;
 use mago_span::HasSpan;
 use mago_syntax::cst::Access;
 use mago_syntax::cst::ArrayAccess;
+use mago_syntax::cst::BinaryOperator;
 use mago_syntax::cst::Call;
+use mago_syntax::cst::ClassConstantAccess;
 use mago_syntax::cst::ClassLikeConstantSelector;
 use mago_syntax::cst::ClassLikeMemberSelector;
 use mago_syntax::cst::Construct;
@@ -46,8 +48,10 @@ pub mod array;
 pub mod variable;
 
 pub(crate) fn get_literal_array_key(expression: &Expression<'_>, artifacts: &AnalysisArtifacts) -> Option<ArrayKey> {
-    let key_type = artifacts.get_expression_type(expression)?;
+    get_array_key_from_type(artifacts.get_expression_type(expression)?)
+}
 
+fn get_array_key_from_type(key_type: &TUnion) -> Option<ArrayKey> {
     Some(if key_type.is_null() {
         ArrayKey::String(empty_word())
     } else if key_type.is_true() {
@@ -100,6 +104,9 @@ pub(crate) const fn expression_has_observable_side_effect(expression: &Expressio
         }
         Expression::Binary(b) => {
             expression_has_observable_side_effect(b.lhs) || expression_has_observable_side_effect(b.rhs)
+        }
+        Expression::ArrayAccess(a) => {
+            expression_has_observable_side_effect(a.array) || expression_has_observable_side_effect(a.index)
         }
         Expression::Conditional(c) => {
             matches!(c.then, Some(then_expr) if expression_has_observable_side_effect(then_expr))
@@ -310,7 +317,13 @@ fn get_extended_expression_id<'ast, 'arena>(
     }
 
     Some(match expression {
-        Expression::UnaryPrefix(UnaryPrefix { operator: UnaryPrefixOperator::Reference(_), operand }) => {
+        Expression::UnaryPrefix(UnaryPrefix {
+            operator:
+                UnaryPrefixOperator::Reference(_)
+                | UnaryPrefixOperator::PreIncrement(_)
+                | UnaryPrefixOperator::PreDecrement(_),
+            operand,
+        }) => {
             return get_expression_id(operand, this_class_name, resolved_names, codebase);
         }
         Expression::Variable(variable) => word(get_variable_id(variable)?),
@@ -420,8 +433,20 @@ pub fn get_static_property_access_expression_id<'ast, 'arena>(
     resolved_names: &'ast ResolvedNames<'arena>,
     codebase: Option<&CodebaseMetadata>,
 ) -> Option<Word> {
-    let class = get_extended_expression_id(class_expr, this_class_name, resolved_names, codebase, true)?;
     let property = get_variable_id(property)?;
+    let class = match (class_expr, this_class_name, codebase) {
+        (Expression::Parent(_), Some(this_class_name), Some(codebase))
+            if codebase
+                .get_class_like(this_class_name.as_bytes())
+                .and_then(|metadata| metadata.declaring_property_ids.get(&word(property)))
+                .is_some_and(|declaring_class| {
+                    !declaring_class.as_bytes().eq_ignore_ascii_case(this_class_name.as_bytes())
+                }) =>
+        {
+            this_class_name
+        }
+        _ => get_extended_expression_id(class_expr, this_class_name, resolved_names, codebase, true)?,
+    };
 
     Some(concat_word!(class.as_bytes(), b"::", property))
 }
@@ -465,6 +490,18 @@ fn get_string_key_id(literal_string: &LiteralString<'_>) -> Word {
         return word(literal_string.raw);
     }
 
+    quote_key(value)
+}
+
+/// The id of a literal array key, spelled as `get_index_id` spells the same key written in code.
+pub(crate) fn get_array_key_id(key: ArrayKey) -> Word {
+    match key {
+        ArrayKey::String(value) => quote_key(value.as_bytes()),
+        key => key.id_word(),
+    }
+}
+
+fn quote_key(value: &[u8]) -> Word {
     let mut id = Vec::with_capacity(value.len() + 2);
     id.push(b'\'');
     for &byte in value {
@@ -506,15 +543,23 @@ where
         .collect()
 }
 
-/// Whether an id such as `$a[$i]` reads `variable` (`$i`) inside an offset, so it names another element once
-/// `variable` changes.
+/// Whether an id such as `$a[$i]` or `$a[1 + $i]` reads `variable` (`$i`) inside an offset, so it names another
+/// element once `variable` changes.
 pub fn uses_variable_as_offset(id: &[u8], variable: &[u8]) -> bool {
     variable.first() == Some(&b'$')
-        && memchr::memchr_iter(b'[', id).any(|bracket| {
+        && memchr::memchr3_iter(b'[', b' ', b'(', id).any(|bracket| {
             id[bracket + 1..]
                 .strip_prefix(variable)
                 .is_some_and(|rest| rest.first().is_none_or(|next| !(next.is_ascii_alphanumeric() || *next == b'_')))
         })
+}
+
+/// Whether an id such as `$a[$h->pos]` reads a property of `variable` (`$h`) inside an offset, so it names another
+/// element once that property changes.
+pub fn uses_property_as_offset(id: &[u8], variable: &[u8]) -> bool {
+    memchr::memchr_iter(b'[', id).any(|bracket| {
+        id[bracket + 1..].strip_prefix(variable).is_some_and(|rest| rest.starts_with(b"->") || rest.starts_with(b"?->"))
+    })
 }
 
 pub fn get_index_id<'ast, 'arena>(
@@ -529,8 +574,81 @@ pub fn get_index_id<'ast, 'arena>(
         Expression::UnaryPostfix(unary_postfix) => {
             return get_index_id(unary_postfix.operand, this_class_name, resolved_names, codebase);
         }
+        Expression::Access(Access::ClassConstant(access)) => {
+            match get_class_constant_key(access, this_class_name, resolved_names, codebase) {
+                Some(key) => get_array_key_id(key),
+                None => return get_expression_id(expression, this_class_name, resolved_names, codebase),
+            }
+        }
+        Expression::Parenthesized(parenthesized) if is_arithmetic_offset(parenthesized.expression) => {
+            return get_index_id(parenthesized.expression, this_class_name, resolved_names, codebase);
+        }
+        Expression::Binary(binary) if is_arithmetic_offset(expression) => {
+            let operand_id = |operand: &'ast Expression<'arena>| {
+                let operand = operand.unparenthesized();
+                let id = get_index_id(operand, this_class_name, resolved_names, codebase)?;
+
+                Some(if matches!(operand, Expression::Binary(_)) {
+                    concat_word!(b"(", id.as_bytes(), b")")
+                } else {
+                    id
+                })
+            };
+
+            let lhs = operand_id(binary.lhs)?;
+            let rhs = operand_id(binary.rhs)?;
+            let operator: &[u8] = match binary.operator {
+                BinaryOperator::Addition(_) => b" + ",
+                BinaryOperator::Subtraction(_) => b" - ",
+                BinaryOperator::Multiplication(_) => b" * ",
+                BinaryOperator::Division(_) => b" / ",
+                BinaryOperator::Modulo(_) => b" % ",
+                _ => b" ** ",
+            };
+
+            concat_word!(lhs.as_bytes(), operator, rhs.as_bytes())
+        }
         _ => return get_expression_id(expression, this_class_name, resolved_names, codebase),
     })
+}
+
+/// Whether an offset is arithmetic over plain variables and int literals (`$i + 1`, `($i + 1) * 2`).
+fn is_arithmetic_offset(expression: &Expression<'_>) -> bool {
+    match expression.unparenthesized() {
+        Expression::Variable(Variable::Direct(_)) | Expression::Literal(Literal::Integer(_)) => true,
+        Expression::Binary(binary) => {
+            matches!(
+                binary.operator,
+                BinaryOperator::Addition(_)
+                    | BinaryOperator::Subtraction(_)
+                    | BinaryOperator::Multiplication(_)
+                    | BinaryOperator::Division(_)
+                    | BinaryOperator::Modulo(_)
+                    | BinaryOperator::Exponentiation(_)
+            ) && is_arithmetic_offset(binary.lhs)
+                && is_arithmetic_offset(binary.rhs)
+        }
+        _ => false,
+    }
+}
+
+fn get_class_constant_key(
+    access: &ClassConstantAccess<'_>,
+    this_class_name: Option<Word>,
+    resolved_names: &ResolvedNames<'_>,
+    codebase: Option<&CodebaseMetadata>,
+) -> Option<ArrayKey> {
+    let ClassLikeConstantSelector::Identifier(constant) = &access.constant else {
+        return None;
+    };
+
+    let class = match unwrap_expression(access.class) {
+        Expression::Self_(_) => this_class_name?,
+        Expression::Identifier(identifier) => word(resolved_names.get(&identifier)),
+        _ => return None,
+    };
+
+    get_array_key_from_type(codebase?.get_class_constant_type(class.as_bytes(), constant.value).as_deref()?)
 }
 
 pub fn get_function_like_id_from_call<'ast, 'arena>(
@@ -631,6 +749,7 @@ pub(crate) fn merge_conditional_locals<A>(
 ) where
     A: mago_allocator::Arena,
 {
+    let mut conditional_paths = vec![];
     for (variable_id, current_type) in &mut block_context.locals {
         match previous_locals.get(variable_id) {
             Some(previous_type) if previous_type != current_type => {
@@ -641,13 +760,20 @@ pub(crate) fn merge_conditional_locals<A>(
                     context.settings.combiner_options(),
                 ));
             }
-            None if !variable_id.as_bytes().iter().any(|byte| matches!(byte, b'[' | b'-' | b':')) => {
+            Some(_) => {}
+            None if variable_id.as_bytes().iter().any(|byte| matches!(byte, b'[' | b'-' | b':')) => {
+                conditional_paths.push(*variable_id);
+            }
+            None => {
                 let mut possibly_undefined = (**current_type).clone();
                 possibly_undefined.set_possibly_undefined(true, None);
                 *current_type = std::rc::Rc::new(possibly_undefined);
                 block_context.possibly_undefined_variable_ids.insert(*variable_id);
             }
-            _ => {}
         }
+    }
+
+    for variable_id in conditional_paths {
+        block_context.locals.remove(&variable_id);
     }
 }

@@ -34,6 +34,7 @@ use crate::ttype::atomic::scalar::float::TFloat;
 use crate::ttype::atomic::scalar::int::TInteger;
 use crate::ttype::atomic::scalar::string::TString;
 use crate::ttype::atomic::scalar::string::TStringCasing;
+use crate::ttype::atomic::scalar::string::TStringLiteral;
 use crate::ttype::flags::UnionFlags;
 use crate::ttype::get_mixed;
 use crate::ttype::shared::get_static_atomic;
@@ -241,6 +242,28 @@ impl TUnion {
 
     #[inline]
     #[must_use]
+    pub const fn from_docblock(&self) -> bool {
+        self.flags.contains(UnionFlags::FROM_DOCBLOCK)
+    }
+
+    #[inline]
+    pub fn set_from_docblock(&mut self, value: bool) {
+        self.flags.set(UnionFlags::FROM_DOCBLOCK, value);
+    }
+
+    /// Marks the type as coming from a docblock when `value` is true.
+    #[inline]
+    #[must_use]
+    pub fn with_from_docblock(mut self, value: bool) -> Self {
+        if value {
+            self.set_from_docblock(true);
+        }
+
+        self
+    }
+
+    #[inline]
+    #[must_use]
     pub const fn populated(&self) -> bool {
         self.flags.contains(UnionFlags::POPULATED)
     }
@@ -381,6 +404,10 @@ impl TUnion {
     /// `non-negative-int`, `non-empty-string`, or `int<1, max>` are preserved.
     pub fn widen_literals(&mut self) {
         self.widen(WidenKind::Literals);
+    }
+
+    pub fn widen_literal_values(&mut self) {
+        self.widen(WidenKind::LiteralValues);
     }
 
     fn widen(&mut self, kind: WidenKind) {
@@ -644,7 +671,14 @@ impl TUnion {
         self.types.iter().any(|t| match t {
             TAtomic::Null | TAtomic::Void => true,
             TAtomic::Mixed(mixed) => !mixed.is_non_null(),
-            TAtomic::GenericParameter(parameter) => parameter.constraint.has_nullish(),
+            TAtomic::GenericParameter(parameter) => {
+                parameter.constraint.has_nullish()
+                    && parameter.intersection_types.as_ref().is_none_or(|types| {
+                        types.iter().all(|intersected| {
+                            matches!(intersected, TAtomic::Mixed(_) | TAtomic::GenericParameter(_) | TAtomic::Null)
+                        })
+                    })
+            }
             _ => false,
         }) && !self.types.is_empty()
     }
@@ -1455,6 +1489,7 @@ pub fn populate_union_type(
 enum WidenKind {
     Scalars,
     Literals,
+    LiteralValues,
 }
 
 /// Recursively generalises narrowed scalars to their general form within the
@@ -1561,6 +1596,15 @@ fn widened_scalar(scalar: &TScalar, kind: WidenKind) -> Option<TScalar> {
             Some(TScalar::Float(TFloat::Float))
         }
         (TScalar::Float(TFloat::Literal(_) | TFloat::UnspecifiedLiteral), WidenKind::Literals) => {
+            Some(TScalar::Float(TFloat::Float))
+        }
+        (TScalar::String(TString { literal: Some(TStringLiteral::Value(_)), .. }), WidenKind::LiteralValues) => {
+            Some(TScalar::String(TString::general()))
+        }
+        (TScalar::Integer(TInteger::Literal(_) | TInteger::UnspecifiedLiteral), WidenKind::LiteralValues) => {
+            Some(TScalar::Integer(TInteger::Unspecified))
+        }
+        (TScalar::Float(TFloat::Literal(_) | TFloat::UnspecifiedLiteral), WidenKind::LiteralValues) => {
             Some(TScalar::Float(TFloat::Float))
         }
         (TScalar::Bool(boolean), _) if !boolean.is_general() => Some(TScalar::Bool(TBool::general())),

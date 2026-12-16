@@ -16,8 +16,10 @@ use mago_reporting::IssueCollection;
 
 use mago_algebra::saturate_shared_clauses;
 use mago_codex::metadata::CodebaseMetadata;
+use mago_codex::misc::GenericParent;
 use mago_codex::ttype;
 use mago_codex::ttype::TType;
+use mago_codex::ttype::TypeRef;
 use mago_codex::ttype::add_optional_union_type;
 use mago_codex::ttype::atomic::TAtomic;
 use mago_codex::ttype::atomic::array::TArray;
@@ -27,7 +29,9 @@ use mago_codex::ttype::atomic::derived::TDerived;
 use mago_codex::ttype::atomic::object::TObject;
 use mago_codex::ttype::atomic::scalar::TScalar;
 use mago_codex::ttype::atomic::scalar::bool::TBool;
+use mago_codex::ttype::atomic::scalar::float::TFloat;
 use mago_codex::ttype::atomic::scalar::int::TInteger;
+use mago_codex::ttype::atomic::scalar::string::TString;
 use mago_codex::ttype::combine_union_types;
 use mago_codex::ttype::combine_union_types_preserving_array_shapes;
 use mago_codex::ttype::combine_union_types_rc;
@@ -35,11 +39,15 @@ use mago_codex::ttype::combiner::CombinerOptions;
 use mago_codex::ttype::get_array_parameters;
 use mago_codex::ttype::get_arraykey;
 use mago_codex::ttype::get_iterable_parameters;
+use mago_codex::ttype::get_iterator_method_return_type;
 use mago_codex::ttype::get_literal_string;
 use mago_codex::ttype::get_mixed;
 use mago_codex::ttype::get_never;
 use mago_codex::ttype::get_non_empty_string;
+use mago_codex::ttype::get_specialized_template_type;
 use mago_codex::ttype::get_string;
+use mago_codex::ttype::template::TemplateResult;
+use mago_codex::ttype::template::inferred_type_replacer;
 use mago_codex::ttype::union::TUnion;
 use mago_reporting::Annotation;
 use mago_reporting::Issue;
@@ -77,9 +85,12 @@ use crate::artifacts::AnalysisArtifacts;
 use crate::artifacts::CheckpointAction;
 use crate::code::IssueCode;
 use crate::context::Context;
+use crate::context::assertion::AssertionContext;
 use crate::context::block::BlockContext;
 use crate::context::block::BreakContext;
+use crate::context::block::PossiblyThrownGenericException;
 use crate::context::scope::control_action::ControlAction;
+use crate::context::scope::finally_scope::FinallyJump;
 use crate::context::scope::loop_scope::LoopScope;
 use crate::context::scope::var_has_root;
 use crate::context::utils::inherit_branch_context_properties;
@@ -89,9 +100,13 @@ use crate::formula::negate_or_synthesize;
 use crate::reconciler::reconcile_keyed_types;
 use crate::statement::r#loop::assignment_map_visitor::get_assignment_map;
 use crate::statement::r#loop::cleaner::clean_nodes;
+use crate::utils::docblock::docblock_variant;
+use crate::utils::exception::get_throw_type_atomics;
+use crate::utils::exception::get_throw_type_object_names;
+use crate::utils::exception::is_structural_throw_type;
 use crate::utils::misc::unwrap_expression;
 
-mod assignment_map_visitor;
+pub(crate) mod assignment_map_visitor;
 mod cleaner;
 mod convergence;
 pub(crate) mod memo;
@@ -102,6 +117,8 @@ pub mod r#do;
 pub mod r#for;
 pub mod foreach;
 pub mod r#while;
+
+const MAX_ITERATOR_PROTOCOL_RECURSION_DEPTH: usize = 64;
 
 pub fn parse_control_flow_level<'ctx, 'arena, A>(
     level: Option<&Expression<'arena>>,
@@ -137,6 +154,44 @@ where
     );
 
     Ok(1)
+}
+
+pub(crate) fn record_jump<A>(
+    context: &Context<'_, '_, A>,
+    block_context: &BlockContext<'_>,
+    artifacts: &mut AnalysisArtifacts,
+    target_index: usize,
+    is_continue: bool,
+) where
+    A: Arena,
+{
+    if let Some(finally_scope) = block_context.finally_scope.as_ref() {
+        let mut finally_scope = finally_scope.borrow_mut();
+        for (variable_id, variable_type) in &block_context.locals {
+            if let Some(finally_type) = finally_scope.locals.get_mut(variable_id) {
+                *finally_type = Rc::new(combine_union_types(
+                    finally_type,
+                    variable_type,
+                    context.codebase,
+                    CombinerOptions::default(),
+                ));
+            } else {
+                finally_scope.locals.insert(*variable_id, Rc::clone(variable_type));
+            }
+        }
+
+        if target_index < finally_scope.break_depth {
+            finally_scope.jumps.push(FinallyJump { target_index, is_continue, locals: block_context.locals.clone() });
+
+            return;
+        }
+    }
+
+    if is_continue {
+        r#continue::record_continue(context, block_context, artifacts, target_index);
+    } else {
+        r#break::record_break(context, block_context, artifacts, target_index);
+    }
 }
 
 fn get_ordinal_string(n: usize) -> String {
@@ -210,12 +265,10 @@ where
 
     if loop_scope.condition_always_false {
         if let Some(condition) = conditions.last() {
-            let type_id = artifacts
-                .get_expression_type(*condition)
-                .map(|t| t.get_id())
-                .unwrap_or_else(|| mago_word::word("false"));
+            let condition_type = artifacts.get_expression_type(*condition);
+            let type_id = condition_type.map(|t| t.get_id()).unwrap_or_else(|| mago_word::word("false"));
 
-            context.collector.report_with_code(
+            let (code, issue) = docblock_variant(
                 IssueCode::ImpossibleCondition,
                 Issue::warning(format!("This loop condition (type `{type_id}`) will always evaluate to false."))
                     .with_annotation(
@@ -223,7 +276,9 @@ where
                             .with_message("This condition is always false, the loop body will never execute"),
                     )
                     .with_help("Check the logic of this loop condition. The loop body is unreachable."),
+                condition_type.is_some_and(|condition_type| condition_type.from_docblock()),
             );
+            context.collector.report_with_code(code, issue);
         }
     }
 
@@ -272,7 +327,9 @@ fn inherit_loop_block_context<'ctx, A>(
     let has_break = loop_scope.final_actions.contains(ControlAction::Break);
     let has_continue = loop_scope.final_actions.contains(ControlAction::Continue);
     let has_break_or_continue = has_break || has_continue;
-    let can_leave_loop = !known_infinite_loop || has_break;
+    let body_always_ends =
+        always_enters_loop && !has_break_or_continue && inner_loop_block_context.flags.has_returned();
+    let can_leave_loop = (!known_infinite_loop || has_break) && !body_always_ends;
 
     inherit_branch_context_properties(context, block_context, &inner_loop_block_context);
 
@@ -318,6 +375,29 @@ fn inherit_loop_block_context<'ctx, A>(
                             ))
                         },
                     );
+                } else if !has_break && !loop_scope.parent_context_variables.contains_key(&variable) {
+                    let variable_type = match loop_scope.possibly_defined_loop_variables.get(&variable) {
+                        Some(continue_type) => Rc::new(ttype::combine_union_types(
+                            &variable_type,
+                            continue_type,
+                            context.codebase,
+                            CombinerOptions::default(),
+                        )),
+                        None => variable_type,
+                    };
+
+                    if loop_scope
+                        .variables_defined_at_every_continue
+                        .as_ref()
+                        .is_some_and(|defined_at_every_continue| defined_at_every_continue.contains(&variable))
+                    {
+                        block_context.locals.insert(variable, variable_type);
+                    } else if !variable.as_bytes().iter().any(|byte| matches!(byte, b'[' | b'-' | b':')) {
+                        let mut variable_type = Rc::unwrap_or_clone(variable_type);
+                        variable_type.set_possibly_undefined(true, None);
+                        block_context.locals.insert(variable, Rc::new(variable_type));
+                        block_context.possibly_undefined_variable_ids.insert(variable);
+                    }
                 }
             }
         }
@@ -374,9 +454,37 @@ fn inherit_loop_block_context<'ctx, A>(
 
         if !always_enters_loop {
             for (variable, variable_type) in inner_loop_block_context.locals {
-                if block_context.locals.contains_key(&variable)
-                    || variable.as_bytes().iter().any(|byte| matches!(byte, b'[' | b'-' | b':'))
-                {
+                if variable.as_bytes().iter().any(|byte| matches!(byte, b'[' | b'-' | b':')) {
+                    continue;
+                }
+
+                let variable_type = match loop_scope.possibly_defined_loop_variables.get(&variable) {
+                    Some(continue_type) if !loop_scope.parent_context_variables.contains_key(&variable) => {
+                        combine_union_types_rc(
+                            &variable_type,
+                            continue_type,
+                            context.codebase,
+                            CombinerOptions::default(),
+                        )
+                    }
+                    _ => variable_type,
+                };
+
+                if let Some(break_type) = block_context.locals.get(&variable) {
+                    if has_break
+                        && !loop_scope.parent_context_variables.contains_key(&variable)
+                        && !loop_scope.variables_defined_by_condition.contains(&variable)
+                    {
+                        let mut combined = ttype::combine_union_types(
+                            break_type,
+                            &variable_type,
+                            context.codebase,
+                            CombinerOptions::default(),
+                        );
+                        combined.set_possibly_undefined(true, None);
+                        block_context.locals.insert(variable, Rc::new(combined));
+                    }
+
                     continue;
                 }
 
@@ -390,10 +498,35 @@ fn inherit_loop_block_context<'ctx, A>(
                 block_context.locals.insert(variable, Rc::new(variable_type));
                 block_context.possibly_undefined_variable_ids.insert(variable);
             }
+
+            for (variable, continue_type) in &loop_scope.possibly_defined_loop_variables {
+                if block_context.locals.contains_key(variable)
+                    || variable.as_bytes().iter().any(|byte| matches!(byte, b'[' | b'-' | b':'))
+                {
+                    continue;
+                }
+
+                let mut variable_type = (**continue_type).clone();
+                variable_type.set_possibly_undefined(true, None);
+                block_context.locals.insert(*variable, Rc::new(variable_type));
+                block_context.possibly_undefined_variable_ids.insert(*variable);
+                block_context.variables_possibly_in_scope.insert(*variable);
+            }
         }
     } else {
         block_context.control_actions.insert(ControlAction::End);
         block_context.flags.set_has_returned(true);
+    }
+
+    if always_enters_loop {
+        for (variable, variable_type) in &block_context.locals {
+            if !variable_type.possibly_undefined()
+                && !loop_scope.parent_context_variables.contains_key(variable)
+                && !variable.as_bytes().iter().any(|byte| matches!(byte, b'[' | b'-' | b':'))
+            {
+                block_context.assigned_variable_ids.entry(*variable).or_insert(loop_scope.span.start.offset);
+            }
+        }
     }
 
     if can_leave_loop {
@@ -422,8 +555,12 @@ where
 {
     let always_enters_loop = Cell::new(always_enters_loop);
 
-    let (mut assignment_map, first_variable_id) = get_assignment_map(pre_conditions, &post_expressions, statements);
-    let assignment_depth_limit = context.settings.loop_assignment_depth_threshold as usize;
+    let (mut assignment_map, first_variable_id, contains_loop) =
+        get_assignment_map(pre_conditions, &post_expressions, statements);
+    let assignment_depth_limit = match context.settings.loop_assignment_depth_threshold as usize {
+        limit if limit > 1 && (contains_loop || loop_parent_context.flags.inside_loop()) => limit - 1,
+        limit => limit,
+    };
     let assignment_depth = if let Some(first_variable_id) = first_variable_id {
         get_assignment_map_depth(first_variable_id, &mut assignment_map, assignment_depth_limit)
     } else {
@@ -439,6 +576,7 @@ where
     if pre_conditions.is_empty() {
         always_assigned_before_loop_body_variables =
             BlockContext::get_new_or_updated_locals(loop_parent_context, loop_context);
+        always_assigned_before_loop_body_variables.extend(loop_scope.header_assigned_variables.iter().copied());
     } else {
         let assertion_context = context.get_assertion_context_from_block(loop_context);
 
@@ -499,6 +637,7 @@ where
 
     let final_actions = ControlAction::from_statements(statements.iter().collect(), vec![], Some(artifacts), true);
     let does_always_break = final_actions.len() == 1 && final_actions.contains(ControlAction::Break);
+    let body_end_is_reached = final_actions.contains(ControlAction::None);
 
     let mut continue_context;
     let mut inner_do_context = None;
@@ -509,7 +648,7 @@ where
         continue_context = loop_context.clone();
 
         artifacts.set_loop_scope(loop_scope.clone());
-        for (condition_offset, pre_condition) in pre_conditions.iter().enumerate() {
+        for (condition_offset, pre_condition) in pre_conditions.iter().enumerate().filter(|_| !is_do) {
             let Some(clauses) = pre_condition_clauses.get_mut(condition_offset) else {
                 continue;
             };
@@ -527,8 +666,8 @@ where
             )?;
         }
 
-        pre_conditions_applied = true;
-        if !pre_conditions.is_empty() {
+        pre_conditions_applied = !is_do;
+        if !pre_conditions.is_empty() && !is_do {
             // SAFETY: `artifacts.loop_scope` is set to `Some(loop_scope)` immediately before entering
             // this branch (it was placed there for the pre-condition analysis), so taking it now is sound.
             loop_scope = unsafe { artifacts.take_loop_scope_unchecked() };
@@ -540,18 +679,53 @@ where
         }
 
         analyze_statements(statements, context, &mut continue_context, artifacts)?;
+
+        // A do-while condition runs after the body, so it sees what the body narrowed.
+        if is_do && continue_context.flags.has_returned() {
+            pre_conditions_applied = true;
+        } else if is_do {
+            for (condition_offset, pre_condition) in pre_conditions.iter().enumerate() {
+                let Some(clauses) = pre_condition_clauses.get_mut(condition_offset) else {
+                    continue;
+                };
+
+                apply_pre_condition_to_loop_context(
+                    context,
+                    pre_condition,
+                    clauses,
+                    &mut continue_context,
+                    loop_parent_context,
+                    artifacts,
+                    is_do,
+                    !pre_conditions_applied,
+                    condition_offset + 1 == pre_conditions.len(),
+                )?;
+            }
+
+            pre_conditions_applied = true;
+        }
+
         loop_scope = unsafe {
             // SAFETY: we know the loop scope will remain in the context.
             artifacts.take_loop_scope_unchecked()
         };
 
-        update_loop_scope_contexts(&loop_scope, loop_context, &mut continue_context, loop_parent_context, context);
+        update_loop_scope_contexts(
+            &loop_scope,
+            loop_context,
+            &mut continue_context,
+            loop_parent_context,
+            context,
+            body_end_is_reached,
+        );
 
-        loop_context.flags.set_inside_loop_expressions(true);
-        for post_expression in post_expressions {
-            post_expression.analyze(context, loop_context, artifacts)?;
+        if !continue_context.flags.has_returned() {
+            let mut post_context = continue_context.clone();
+            post_context.flags.set_inside_loop_expressions(true);
+            for post_expression in &post_expressions {
+                post_expression.analyze(context, &mut post_context, artifacts)?;
+            }
         }
-        loop_context.flags.set_inside_loop_expressions(true);
     } else {
         let original_parent_context = loop_parent_context.clone();
 
@@ -603,6 +777,7 @@ where
                 &mut continue_context,
                 &original_parent_context,
                 context,
+                body_end_is_reached,
             );
 
             if is_do {
@@ -734,7 +909,9 @@ where
 
             variables.always.into_iter().chain(variables.sometimes).collect()
         };
-        let unseeded_variables = get_unseeded_variables(statements, pre_conditions, &post_expressions);
+        let (unseeded_variables, nested_loop_variables) =
+            get_unseeded_variables(statements, pre_conditions, &post_expressions);
+        let mut previous_pass_types: WordMap<Rc<TUnion>> = WordMap::default();
         while i <= assignment_depth {
             let previous_output = previous_input
                 .as_ref()
@@ -743,6 +920,8 @@ where
             let mut variables_to_remove = Vec::new();
 
             loop_scope.iteration_count += 1;
+            #[cfg(test)]
+            convergence::record_body_pass();
 
             let mut has_changes = pre_loop_context
                 .locals
@@ -779,7 +958,10 @@ where
                                 &continue_context_type,
                                 parent_context_type,
                                 context.codebase,
-                                CombinerOptions::default(),
+                                CombinerOptions {
+                                    fold_empty_array: always_enters_loop.get(),
+                                    ..CombinerOptions::default()
+                                },
                                 has_self_descending_reference,
                             ))),
                         );
@@ -800,7 +982,10 @@ where
                             &continue_context_type,
                             loop_context_type,
                             codebase,
-                            CombinerOptions::default(),
+                            CombinerOptions {
+                                fold_empty_array: always_enters_loop.get(),
+                                ..CombinerOptions::default()
+                            },
                             has_self_descending_reference,
                         );
 
@@ -812,34 +997,60 @@ where
                         pre_loop_context.remove_variable_from_conflicting_clauses(context, variable_id, None);
                     }
 
-                    // Include widened types from by-reference mutations so they
-                    // propagate to subsequent iterations. This uses a dedicated
-                    // field separate from `possibly_redefined_loop_parent_variables`
-                    // to avoid leaking break-path types into the continue context.
-                    if let Some(byref_type) = loop_scope.by_reference_loop_mutations.get(&variable_id) {
-                        let existing = continue_context.locals.get(&variable_id).cloned();
-                        let combined = match existing {
-                            Some(existing_type) if existing_type.as_ref() != byref_type.as_ref() => {
-                                if !has_self_descending_reference {
-                                    has_changes = true;
+                    if let Some(current_type) = continue_context.locals.get(&variable_id).cloned() {
+                        let current_type = match previous_pass_types.get(&variable_id) {
+                            Some(previous_type) if !Rc::ptr_eq(previous_type, &current_type) => {
+                                match widen_growing_integers(&current_type, previous_type) {
+                                    Some(widened) => {
+                                        let widened = Rc::new(widened);
+                                        continue_context.locals.insert(variable_id, Rc::clone(&widened));
+                                        widened
+                                    }
+                                    None => current_type,
                                 }
-                                simplify_generic_subset_arrays(combine_loop_types(
-                                    &existing_type,
-                                    byref_type,
-                                    codebase,
-                                    CombinerOptions::default(),
-                                    has_self_descending_reference,
-                                ))
                             }
-                            Some(existing_type) => (*existing_type).clone(),
-                            None => (**byref_type).clone(),
+                            _ => current_type,
                         };
 
-                        continue_context.locals.insert(variable_id, Rc::new(combined));
+                        previous_pass_types.insert(variable_id, current_type);
                     }
                 } else {
-                    if !recorded_issues.is_empty() {
+                    if !recorded_issues.is_empty() && (is_do || !nested_loop_variables.contains(&variable_id)) {
                         has_changes = true;
+                    }
+
+                    if !unseeded_variables.contains(&variable_id)
+                        && (is_do || !condition_variables.contains(&variable_id))
+                        && !variable_id.as_bytes().iter().any(|byte| matches!(byte, b'[' | b'-' | b':'))
+                        && !continue_context.references_in_scope.contains_key(&variable_id)
+                    {
+                        let previous_type = previous_pass_types
+                            .get(&variable_id)
+                            .or_else(|| loop_scope.seeded_loop_variables.get(&variable_id))
+                            .cloned();
+                        let mut current_type = continue_context_type;
+                        if let Some(previous_type) = &previous_type {
+                            if is_do && previous_type.types != current_type.types {
+                                current_type = Rc::new(combine_union_types(
+                                    previous_type,
+                                    &current_type,
+                                    codebase,
+                                    CombinerOptions::default(),
+                                ));
+                            }
+
+                            if let Some(widened) = widen_growing_integers(&current_type, previous_type) {
+                                current_type = Rc::new(widened);
+                            }
+
+                            continue_context.locals.insert(variable_id, Rc::clone(&current_type));
+                        }
+
+                        if previous_type.is_none_or(|previous_type| previous_type.types != current_type.types) {
+                            has_changes = true;
+                        }
+
+                        previous_pass_types.insert(variable_id, current_type);
                     }
 
                     if !is_do || variable_id.as_bytes().iter().any(|byte| matches!(byte, b'[' | b'-' | b':')) {
@@ -872,9 +1083,14 @@ where
                     artifacts.finish_expression_type_checkpoint(CheckpointAction::Keep);
                 }
                 continue_context.flags.set_inside_loop_expressions(true);
-                for post_expression in &post_expressions {
-                    post_expression.analyze(context, &mut continue_context, artifacts)?;
-                }
+                let (result, _) = context.record(|context| {
+                    for post_expression in &post_expressions {
+                        post_expression.analyze(context, &mut continue_context, artifacts)?;
+                    }
+
+                    Ok::<(), AnalysisError>(())
+                });
+                result?;
                 continue_context.flags.set_inside_loop_expressions(false);
 
                 break;
@@ -1063,6 +1279,7 @@ where
                     &mut continue_context,
                     &original_parent_context,
                     context,
+                    body_end_is_reached,
                 );
 
                 if is_do {
@@ -1112,18 +1329,27 @@ where
         }
         tracing::trace!(file = %String::from_utf8_lossy(context.source_file.name.as_ref()), offset = loop_scope.span.start.offset, converged_passes, "Loop convergence skips");
 
-        for issue in first_iteration_issues {
+        for issue in &first_iteration_issues {
             if !is_iteration_dependent_truthiness_issue(issue.code.as_deref())
-                && !recorded_issues.iter().any(|existing| existing == &issue)
+                && !recorded_issues.iter().any(|existing| existing == issue)
             {
-                recorded_issues.push(issue);
+                recorded_issues.push(issue.clone());
             }
         }
 
-        if !recorded_issues.is_empty() {
-            for issue in recorded_issues {
-                context.collector.report(issue);
+        for issue in recorded_issues {
+            if is_do
+                && is_iteration_dependent_truthiness_issue(issue.code.as_deref())
+                && !first_iteration_issues.iter().any(|first| {
+                    first.code == issue.code
+                        && first.annotations.first().map(|annotation| annotation.span)
+                            == issue.annotations.first().map(|annotation| annotation.span)
+                })
+            {
+                continue;
             }
+
+            context.collector.report(issue);
         }
     }
 
@@ -1212,7 +1438,14 @@ where
         }
     }
 
+    for variable_id in loop_context.assigned_variable_ids.keys() {
+        if loop_parent_context.locals.contains_key(variable_id) {
+            loop_parent_context.remove_variable_from_conflicting_clauses(context, *variable_id, None);
+        }
+    }
+
     if !does_always_break {
+        let footprint = memo::get_loop_footprint(artifacts, loop_scope.span);
         for (variable_id, variable_type) in loop_parent_context.locals.clone() {
             if let Some(continue_context_type) = continue_context.locals.get_mut(&variable_id) {
                 if continue_context_type.is_mixed() {
@@ -1228,7 +1461,12 @@ where
                     };
 
                     loop_parent_context.locals.insert(variable_id, exit_type);
-                    loop_parent_context.remove_variable_from_conflicting_clauses(context, variable_id, None);
+                    if !footprint
+                        .as_ref()
+                        .is_some_and(|footprint| memo::is_untouched(variable_id, footprint, loop_parent_context))
+                    {
+                        loop_parent_context.remove_variable_from_conflicting_clauses(context, variable_id, None);
+                    }
                 } else if continue_context_type != &variable_type {
                     loop_parent_context.locals.insert(
                         variable_id,
@@ -1282,14 +1520,19 @@ where
 
         for (variable, value) in assignments {
             let variable_id = word(variable.name);
-            if only_condition_variables.is_none_or(|variable_ids| variable_ids.contains(&variable_id))
-                && let Some(value_type) = artifacts.get_rc_expression_type(value)
-            {
+            let Some(value_type) = artifacts.get_rc_expression_type(value) else {
+                continue;
+            };
+
+            if only_condition_variables.is_none_or(|variable_ids| variable_ids.contains(&variable_id)) {
                 if let Some(inner_do_context) = inner_do_context.as_mut() {
                     inner_do_context.locals.insert(variable_id, Rc::clone(value_type));
                 }
 
                 continue_context.locals.insert(variable_id, Rc::clone(value_type));
+            } else if let Some(end_type) = continue_context.locals.get(&variable_id) {
+                let combined = combine_union_types(end_type, value_type, codebase, CombinerOptions::default());
+                continue_context.locals.insert(variable_id, Rc::new(combined));
             }
         }
 
@@ -1301,6 +1544,19 @@ where
 
         if !negated_pre_condition_types.is_empty() {
             let mut changed_variable_ids = WordSet::default();
+
+            if is_do {
+                for variable_id in negated_pre_condition_types.keys() {
+                    if let Some(pre_loop_type) = loop_parent_context.locals.get(variable_id)
+                        && let Some(end_type) = continue_context.locals.get(variable_id)
+                        && end_type != pre_loop_type
+                    {
+                        let combined =
+                            combine_union_types(pre_loop_type, end_type, codebase, CombinerOptions::default());
+                        continue_context.locals.insert(*variable_id, Rc::new(combined));
+                    }
+                }
+            }
 
             reconcile_keyed_types(
                 context,
@@ -1401,6 +1657,13 @@ where
         }
     }
 
+    let mut header_variables = ShortCircuitedVariables::default();
+    if always_enters_loop.get() && does_sometimes_continue && !does_sometimes_break {
+        for expression in pre_conditions.iter().chain(&post_expressions) {
+            header_variables.walk_expression(expression, &mut ());
+        }
+    }
+
     if always_enters_loop.get() {
         for (variable_id, variable_type) in &continue_context.locals {
             // if there are break statements in the loop it's not certain
@@ -1414,6 +1677,21 @@ where
                         .as_ref()
                         .is_some_and(|defined_at_every_break| defined_at_every_break.contains(variable_id))
                 {
+                    let mut variable_type = match loop_scope.possibly_defined_loop_parent_variables.get(variable_id) {
+                        Some(possibly_defined_type) => combine_loop_types(
+                            variable_type,
+                            possibly_defined_type,
+                            codebase,
+                            CombinerOptions::default(),
+                            preserve_array_shapes_for.contains(variable_id),
+                        ),
+                        None => (**variable_type).clone(),
+                    };
+
+                    variable_type.set_possibly_undefined(true, None);
+                    loop_parent_context.locals.insert(*variable_id, Rc::new(variable_type));
+                    loop_parent_context.possibly_undefined_variable_ids.insert(*variable_id);
+                    loop_parent_context.variables_possibly_in_scope.insert(*variable_id);
                     continue;
                 }
 
@@ -1445,6 +1723,20 @@ where
                                 overwrite_empty_array: can_overwrite_empty_array,
                                 ..CombinerOptions::default()
                             },
+                            preserve_array_shapes_for.contains(variable_id),
+                        )),
+                    );
+                } else if !does_sometimes_break
+                    && !header_variables.mentions(*variable_id)
+                    && let Some(continue_type) = loop_scope.parent_variables_at_continues.get(variable_id)
+                {
+                    loop_parent_context.locals.insert(
+                        *variable_id,
+                        Rc::new(combine_loop_types(
+                            variable_type,
+                            continue_type,
+                            codebase,
+                            CombinerOptions::default(),
                             preserve_array_shapes_for.contains(variable_id),
                         )),
                     );
@@ -1576,6 +1868,8 @@ fn is_iteration_dependent_truthiness_issue(code: Option<&str>) -> bool {
             | IssueCode::UnreachableSwitchCase
             | IssueCode::UnreachableSwitchDefault
             | IssueCode::ImpossibleAssignment
+            | IssueCode::DocblockTypeContradiction
+            | IssueCode::RedundantConditionGivenDocblockType
             | IssueCode::NoValue)
     )
 }
@@ -1722,7 +2016,15 @@ fn collect_condition_assignments<'ast, 'arena>(
         Expression::Parenthesized(parenthesized) => {
             collect_condition_assignments(parenthesized.expression, assignments)
         }
-        Expression::UnaryPrefix(unary) => collect_condition_assignments(unary.operand, assignments),
+        Expression::UnaryPrefix(unary) => {
+            if matches!(unary.operator, UnaryPrefixOperator::PreIncrement(_) | UnaryPrefixOperator::PreDecrement(_))
+                && let Expression::Variable(Variable::Direct(variable)) = unary.operand
+            {
+                assignments.push((variable, expression));
+            }
+
+            collect_condition_assignments(unary.operand, assignments);
+        }
         Expression::Binary(binary) => {
             collect_condition_assignments(binary.lhs, assignments);
             collect_condition_assignments(binary.rhs, assignments);
@@ -1759,14 +2061,14 @@ fn get_unseeded_variables(
     statements: &[Statement<'_>],
     pre_conditions: &[&Expression<'_>],
     post_expressions: &[&Expression<'_>],
-) -> WordSet {
+) -> (WordSet, WordSet) {
     let mut owners = NestedLoopOwners::default();
     for statement in statements {
         owners.walk_statement(statement, &mut ());
     }
 
     if owners.breaks_loop {
-        return WordSet::default();
+        return (WordSet::default(), WordSet::default());
     }
 
     for expression in pre_conditions.iter().chain(post_expressions) {
@@ -1798,8 +2100,9 @@ fn get_unseeded_variables(
         }
     }
 
-    unseeded.extend(owners.owners.into_iter().filter_map(|(variable, owner)| owner.map(|_| variable)));
-    unseeded
+    let nested: WordSet = owners.owners.into_iter().filter_map(|(variable, owner)| owner.map(|_| variable)).collect();
+    unseeded.extend(nested.iter().copied());
+    (unseeded, nested)
 }
 
 fn collect_variables(node: Node<'_, '_>, variables: &mut WordSet) {
@@ -1916,6 +2219,17 @@ struct ShortCircuitedVariables {
     assigned: WordSet,
 }
 
+impl ShortCircuitedVariables {
+    fn mentions(&self, variable_id: Word) -> bool {
+        let root = match variable_id.as_bytes().iter().position(|byte| matches!(byte, b'[' | b'-' | b':')) {
+            Some(end) => word(&variable_id.as_bytes()[..end]),
+            None => variable_id,
+        };
+
+        self.always.contains(&root) || self.sometimes.contains(&root)
+    }
+}
+
 impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for ShortCircuitedVariables {
     fn walk_in_direct_variable(&mut self, variable: &'ast DirectVariable<'arena>, _context: &mut ()) {
         (if self.depth == 0 { &mut self.always } else { &mut self.sometimes }).insert(word(variable.name));
@@ -1956,10 +2270,33 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for ShortCircuitedVariables {
     }
 }
 
-pub(super) fn is_always_true_literal(expression: &Expression<'_>) -> bool {
+pub(super) fn is_always_true_condition<A>(context: &Context<'_, '_, A>, expression: &Expression<'_>) -> bool
+where
+    A: Arena,
+{
     match expression {
+        Expression::Parenthesized(parenthesized) => is_always_true_condition(context, parenthesized.expression),
+        Expression::UnaryPrefix(UnaryPrefix {
+            operator: UnaryPrefixOperator::Negation(_) | UnaryPrefixOperator::Plus(_),
+            operand,
+        }) => {
+            matches!(operand, Expression::Literal(Literal::Integer(_) | Literal::Float(_)))
+                && is_always_true_condition(context, operand)
+        }
         Expression::Literal(Literal::True(_)) => true,
-        Expression::Literal(Literal::Integer(integer)) => integer.value.is_none_or(|value| value > 0),
+        Expression::Literal(Literal::Integer(integer)) => integer.value != Some(0),
+        Expression::Literal(Literal::Float(float)) => *float.value != 0.0,
+        Expression::Literal(Literal::String(string)) => string.value.is_some_and(|value| !matches!(value, b"" | b"0")),
+        Expression::ConstantAccess(constant) => context
+            .codebase
+            .get_constant(context.resolved_names.get(constant))
+            .or_else(|| {
+                (constant.name.is_local() && !context.resolved_names.is_imported(&constant.name))
+                    .then(|| context.codebase.get_constant(constant.name.value()))
+                    .flatten()
+            })
+            .and_then(|metadata| metadata.inferred_type.as_ref())
+            .is_some_and(TUnion::is_always_truthy),
         _ => false,
     }
 }
@@ -1994,6 +2331,23 @@ fn condition_needs_analyzed_types(expression: &Expression<'_>) -> bool {
     }
 }
 
+fn has_relational_comparison(expression: &Expression<'_>) -> bool {
+    match expression {
+        Expression::Parenthesized(parenthesized) => has_relational_comparison(parenthesized.expression),
+        Expression::Binary(binary) => match binary.operator {
+            BinaryOperator::LessThan(_)
+            | BinaryOperator::LessThanOrEqual(_)
+            | BinaryOperator::GreaterThan(_)
+            | BinaryOperator::GreaterThanOrEqual(_) => true,
+            BinaryOperator::And(_) | BinaryOperator::LowAnd(_) => {
+                has_relational_comparison(binary.lhs) || has_relational_comparison(binary.rhs)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn apply_pre_condition_to_loop_context<'ctx, 'arena, A>(
     context: &mut Context<'ctx, 'arena, A>,
     pre_condition: &Expression<'arena>,
@@ -2019,14 +2373,16 @@ where
     loop_context.flags.set_inside_loop_expressions(false);
     loop_context.flags.set_inside_conditional(false);
 
+    // Under `strict_arithmetic`, `$i < $count` keeps `$i` below `PHP_INT_MAX` once `$count` is known to be an int.
     if first_application
         && tested
-        && condition_needs_analyzed_types(pre_condition)
+        && (condition_needs_analyzed_types(pre_condition)
+            || (context.settings.strict_arithmetic && has_relational_comparison(pre_condition)))
         && let Some(clauses) = get_formula(
             pre_condition_span,
             pre_condition_span,
             pre_condition,
-            context.get_assertion_context_from_block(loop_context),
+            AssertionContext { loop_condition: true, ..context.get_assertion_context_from_block(loop_context) },
             artifacts,
             &context.settings.algebra_thresholds(),
             context.settings.formula_size_threshold,
@@ -2073,8 +2429,7 @@ where
                 .filter(|variable_id| {
                     !loop_parent_context.locals.contains_key(*variable_id)
                         && !variable_id.as_bytes().iter().any(|byte| matches!(byte, b'[' | b'-' | b':'))
-                        && (!short_circuited.sometimes.contains(*variable_id)
-                            || short_circuited.always.contains(*variable_id))
+                        && short_circuited.always.contains(*variable_id)
                 })
                 .copied(),
         );
@@ -2142,9 +2497,23 @@ fn update_loop_scope_contexts<'ctx, A>(
     continue_context: &mut BlockContext<'ctx>,
     pre_outer_context: &BlockContext<'ctx>,
     context: &Context<'ctx, '_, A>,
+    body_end_is_reached: bool,
 ) where
     A: Arena,
 {
+    if !body_end_is_reached {
+        // Only `continue` paths start the next iteration: what a returning or throwing path assigned never gets there.
+        for (variable_id, variable_type) in &mut continue_context.locals {
+            if let Some(next_type) = loop_scope
+                .possibly_redefined_loop_variables
+                .get(variable_id)
+                .or_else(|| pre_outer_context.locals.get(variable_id))
+            {
+                *variable_type = Rc::clone(next_type);
+            }
+        }
+    }
+
     if loop_scope.final_actions.contains(ControlAction::Continue) {
         for (variable_id, variable_type) in &loop_scope.redefined_loop_variables {
             continue_context.locals.insert(*variable_id, Rc::clone(variable_type));
@@ -2289,16 +2658,21 @@ where
     let mut has_valid_iterable_type = false;
     let mut invalid_atomic_ids = Vec::with_capacity(iterator_type.types.len());
 
-    for iterator_atomic_original in iterator_type.types.iter().flat_map(|atomic| match atomic {
-        TAtomic::Derived(TDerived::Intersection(intersection)) => intersection.get_base_type().types.as_ref(),
-        _ => std::slice::from_ref(atomic),
-    }) {
-        let iterator_atomic = if let TAtomic::GenericParameter(generic_parameter) = iterator_atomic_original {
-            generic_parameter.get_constraint().get_single()
-        } else {
-            iterator_atomic_original
-        };
+    let mut iterator_atomics = Vec::with_capacity(iterator_type.types.len());
+    let mut pending_atomics: Vec<&TAtomic> = iterator_type.types.iter().rev().collect();
+    while let Some(atomic) = pending_atomics.pop() {
+        match atomic {
+            TAtomic::Derived(TDerived::Intersection(intersection)) => {
+                pending_atomics.extend(intersection.get_base_type().types.iter().rev());
+            }
+            TAtomic::GenericParameter(generic_parameter) => {
+                pending_atomics.extend(generic_parameter.get_constraint().types.iter().rev());
+            }
+            _ => iterator_atomics.push(atomic),
+        }
+    }
 
+    for iterator_atomic in iterator_atomics {
         match iterator_atomic {
             TAtomic::Null | TAtomic::Scalar(TScalar::Bool(TBool { value: Some(false) })) => {
                 always_enters_loop = false;
@@ -2349,6 +2723,15 @@ where
                         always_enters_loop = false;
 
                         if let Some((k, v)) = get_iterable_parameters(iterator_atomic, context.codebase) {
+                            record_iterator_protocol_throws(
+                                context,
+                                block_context,
+                                atomic_object.name,
+                                atomic_object.type_parameters.as_deref(),
+                                iterator.span(),
+                                foreach.target.key().is_some(),
+                            );
+
                             (k, v)
                         } else {
                             let class_name = atomic_object.name;
@@ -2485,6 +2868,382 @@ where
     // every atomic in the iterator type is iterable; no diagnostic needed
 
     Ok((always_enters_loop, key_type.unwrap_or_else(get_mixed), value_type.unwrap_or_else(get_mixed)))
+}
+
+/// Opens an integer bound that grew between two loop passes, and generalises string literals that
+/// keep growing, so a counter or a built string does not end up as a finite set of literals.
+/// Array values are widened the same way.
+fn widen_growing_integers(current: &TUnion, previous: &TUnion) -> Option<TUnion> {
+    let depth = array_depth(current);
+    if depth > GROWING_ARRAY_DEPTH_LIMIT && depth > array_depth(previous) {
+        return Some(
+            current.clone_with_types(
+                current
+                    .types
+                    .iter()
+                    .map(|atomic| match atomic {
+                        TAtomic::Array(TArray::List(list)) => TAtomic::Array(TArray::List(TList {
+                            non_empty: list.non_empty,
+                            ..TList::new(Arc::new(get_mixed()))
+                        })),
+                        TAtomic::Array(TArray::Keyed(keyed)) => TAtomic::Array(TArray::Keyed(TKeyedArray {
+                            non_empty: keyed.non_empty,
+                            ..TKeyedArray::new_with_parameters(Arc::new(get_arraykey()), Arc::new(get_mixed()))
+                        })),
+                        atomic => atomic.clone(),
+                    })
+                    .collect(),
+            ),
+        );
+    }
+
+    fn bounds<'union>(atomics: impl Iterator<Item = &'union TAtomic>) -> Option<(Option<i64>, Option<i64>)> {
+        let mut result: Option<(Option<i64>, Option<i64>)> = None;
+        for atomic in atomics {
+            let TAtomic::Scalar(TScalar::Integer(integer)) = atomic else {
+                continue;
+            };
+
+            let (lower, upper) = integer.get_bounds();
+            result = Some(match result {
+                None => (lower, upper),
+                Some((previous_lower, previous_upper)) => {
+                    (previous_lower.zip(lower).map(|(a, b)| a.min(b)), previous_upper.zip(upper).map(|(a, b)| a.max(b)))
+                }
+            });
+        }
+
+        result
+    }
+
+    let mut changed = false;
+    let mut widen_ints = false;
+    let mut types = Vec::with_capacity(current.types.len());
+
+    if let (Some((lower, upper)), Some((previous_lower, previous_upper))) =
+        (bounds(current.types.iter()), bounds(previous.types.iter()))
+        && current.types.iter().filter(|atomic| atomic.is_int()).count() > 1
+    {
+        let new_lower = if previous_lower.zip(lower).is_some_and(|(p, c)| c < p) { None } else { lower };
+        let new_upper = if previous_upper.zip(upper).is_some_and(|(p, c)| c > p) { None } else { upper };
+        if new_lower != lower || new_upper != upper {
+            changed = true;
+            widen_ints = true;
+            types.push(TAtomic::Scalar(TScalar::Integer(TInteger::from_bounds(new_lower, new_upper))));
+        }
+    }
+
+    let literal_strings = |union: &TUnion| -> Vec<Word> {
+        union
+            .types
+            .iter()
+            .filter_map(|atomic| match atomic {
+                TAtomic::Scalar(TScalar::String(string)) => string.get_known_literal_value().map(word),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let current_strings = literal_strings(current);
+    let previous_strings = literal_strings(previous);
+    let widen_strings = current_strings.len() > 1
+        && !previous_strings.is_empty()
+        && current_strings.iter().any(|literal| !previous_strings.contains(literal));
+    if widen_strings {
+        changed = true;
+        types.push(TAtomic::Scalar(TScalar::String(TString::general())));
+    }
+
+    let literal_floats = |union: &TUnion| -> Vec<TFloat> {
+        union
+            .types
+            .iter()
+            .filter_map(|atomic| match atomic {
+                TAtomic::Scalar(TScalar::Float(float @ TFloat::Literal(_))) => Some(*float),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let current_floats = literal_floats(current);
+    let previous_floats = literal_floats(previous);
+    let widen_floats = current_floats.len() > 1
+        && !previous_floats.is_empty()
+        && current_floats.iter().any(|literal| !previous_floats.contains(literal));
+    if widen_floats {
+        changed = true;
+        types.push(TAtomic::Scalar(TScalar::float()));
+    }
+
+    let previous_value = previous.types.iter().find_map(|atomic| match atomic {
+        TAtomic::Array(TArray::Keyed(keyed)) => keyed.parameters.as_ref().map(|(_, value)| value.as_ref()),
+        TAtomic::Array(TArray::List(list)) => Some(list.element_type.as_ref()),
+        _ => None,
+    });
+
+    for atomic in current.types.iter() {
+        if (widen_ints && atomic.is_int())
+            || (widen_strings
+                && matches!(atomic, TAtomic::Scalar(TScalar::String(string)) if string.get_known_literal_value().is_some()))
+            || (widen_floats && matches!(atomic, TAtomic::Scalar(TScalar::Float(TFloat::Literal(_)))))
+        {
+            continue;
+        }
+
+        let widened = previous_value.and_then(|previous_value| match atomic {
+            TAtomic::Array(TArray::Keyed(keyed)) => {
+                let (key, value) = keyed.parameters.as_ref()?;
+                let widened_value = widen_growing_integers(value, previous_value)?;
+                let mut keyed = keyed.clone();
+                keyed.parameters = Some((Arc::clone(key), Arc::new(widened_value)));
+                Some(TAtomic::Array(TArray::Keyed(keyed)))
+            }
+            TAtomic::Array(TArray::List(list)) => {
+                let widened_value = widen_growing_integers(&list.element_type, previous_value)?;
+                let mut list = list.clone();
+                list.element_type = Arc::new(widened_value);
+                Some(TAtomic::Array(TArray::List(list)))
+            }
+            _ => None,
+        });
+
+        changed |= widened.is_some();
+        types.push(widened.unwrap_or_else(|| atomic.clone()));
+    }
+
+    changed.then(|| current.clone_with_types(types))
+}
+
+const GROWING_ARRAY_DEPTH_LIMIT: usize = 3;
+
+fn array_depth(union: &TUnion) -> usize {
+    union
+        .types
+        .iter()
+        .map(|atomic| match atomic {
+            TAtomic::Array(TArray::List(list)) => {
+                1 + list
+                    .known_elements
+                    .iter()
+                    .flat_map(|elements| elements.values())
+                    .map(|(_, value)| array_depth(value))
+                    .fold(array_depth(&list.element_type), usize::max)
+            }
+            TAtomic::Array(TArray::Keyed(keyed)) => {
+                1 + keyed
+                    .known_items
+                    .iter()
+                    .flat_map(|items| items.values())
+                    .map(|(_, value)| array_depth(value))
+                    .fold(keyed.parameters.as_ref().map_or(0, |(_, value)| array_depth(value)), usize::max)
+            }
+            _ => 0,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn record_iterator_protocol_throws<'ctx, A>(
+    context: &Context<'ctx, '_, A>,
+    block_context: &mut BlockContext<'ctx>,
+    class_name: Word,
+    type_parameters: Option<&[TUnion]>,
+    span: Span,
+    include_key: bool,
+) where
+    A: Arena,
+{
+    if !context.settings.find_overly_wide_throw_types {
+        return;
+    }
+
+    let mut visited_classes = Vec::new();
+    record_iterator_protocol_throws_recursive(
+        context,
+        block_context,
+        class_name,
+        type_parameters,
+        span,
+        include_key,
+        &mut visited_classes,
+    );
+}
+
+fn record_iterator_protocol_throws_recursive<'ctx, A>(
+    context: &Context<'ctx, '_, A>,
+    block_context: &mut BlockContext<'ctx>,
+    class_name: Word,
+    type_parameters: Option<&[TUnion]>,
+    span: Span,
+    include_key: bool,
+    visited_classes: &mut Vec<(Word, Option<Vec<TUnion>>)>,
+) where
+    A: Arena,
+{
+    let Some(class_metadata) = context.codebase.get_class_like(class_name.as_bytes()) else {
+        return;
+    };
+
+    let type_parameters_key = type_parameters.map(|types| types.to_vec());
+    if visited_classes.len() >= MAX_ITERATOR_PROTOCOL_RECURSION_DEPTH
+        || visited_classes.iter().any(|(visited_class, visited_type_parameters)| {
+            visited_class == &class_metadata.name && visited_type_parameters == &type_parameters_key
+        })
+    {
+        return;
+    }
+    visited_classes.push((class_metadata.name, type_parameters_key));
+
+    if context.codebase.is_instance_of(class_name.as_bytes(), b"Iterator") {
+        record_iterator_method_throws(context, block_context, class_name, type_parameters, span, include_key);
+        let _ = visited_classes.pop();
+        return;
+    }
+
+    if !context.codebase.is_instance_of(class_name.as_bytes(), b"IteratorAggregate") {
+        let _ = visited_classes.pop();
+        return;
+    }
+
+    record_method_throws(context, block_context, class_name, type_parameters, b"getiterator", span);
+
+    let Some(return_type) =
+        get_iterator_method_return_type(context.codebase, class_metadata, type_parameters, b"getiterator")
+    else {
+        let _ = visited_classes.pop();
+        return;
+    };
+
+    for atomic_type in return_type.types.iter() {
+        for returned_class in atomic_type.get_all_object_names() {
+            if !context.codebase.is_instance_of(returned_class.as_bytes(), b"Iterator")
+                && !context.codebase.is_instance_of(returned_class.as_bytes(), b"IteratorAggregate")
+            {
+                continue;
+            }
+
+            let returned_type_parameters = match atomic_type {
+                TAtomic::Object(TObject::Named(named_object)) if named_object.name == returned_class => {
+                    named_object.type_parameters.as_deref()
+                }
+                _ => None,
+            };
+
+            record_iterator_protocol_throws_recursive(
+                context,
+                block_context,
+                returned_class,
+                returned_type_parameters,
+                span,
+                include_key,
+                visited_classes,
+            );
+        }
+    }
+
+    let _ = visited_classes.pop();
+}
+
+fn record_iterator_method_throws<'ctx, A>(
+    context: &Context<'ctx, '_, A>,
+    block_context: &mut BlockContext<'ctx>,
+    class_name: Word,
+    type_parameters: Option<&[TUnion]>,
+    span: Span,
+    include_key: bool,
+) where
+    A: Arena,
+{
+    let methods: &[&[u8]] = if include_key {
+        &[b"current", b"key", b"next", b"rewind", b"valid"]
+    } else {
+        &[b"current", b"next", b"rewind", b"valid"]
+    };
+
+    for method_name in methods {
+        record_method_throws(context, block_context, class_name, type_parameters, method_name, span);
+    }
+}
+
+fn record_method_throws<'ctx, A>(
+    context: &Context<'ctx, '_, A>,
+    block_context: &mut BlockContext<'ctx>,
+    class_name: Word,
+    type_parameters: Option<&[TUnion]>,
+    method_name: &[u8],
+    span: Span,
+) where
+    A: Arena,
+{
+    let Some(class_metadata) = context.codebase.get_class_like(class_name.as_bytes()) else {
+        return;
+    };
+
+    let Some(method_metadata) = context.codebase.get_declaring_method(class_name.as_bytes(), method_name) else {
+        return;
+    };
+
+    let has_only_inherited_throws = method_metadata.thrown_types.iter().all(|thrown_type| thrown_type.inferred);
+    // A final class fixes this implementation, so inherited throw contracts do not apply here.
+    let is_final_implementation = class_metadata.flags.is_final() && has_only_inherited_throws;
+    let thrown_types: &[_] = if is_final_implementation {
+        &[]
+    } else {
+        context.codebase.get_function_like_thrown_types(Some(class_metadata), method_metadata)
+    };
+
+    for thrown_type in thrown_types {
+        let mut thrown_type_union = thrown_type.type_union.clone();
+        if thrown_type_union.has_template_types() {
+            let mut template_result = TemplateResult::default();
+            for node in thrown_type_union.get_all_child_nodes() {
+                if let TypeRef::Atomic(TAtomic::GenericParameter(parameter)) = node
+                    && let GenericParent::ClassLike(defining_class) = parameter.defining_entity
+                    && let Some(template_type) = get_specialized_template_type(
+                        context.codebase,
+                        parameter.parameter_name,
+                        defining_class,
+                        class_metadata,
+                        type_parameters,
+                    )
+                {
+                    template_result.add_lower_bound(parameter.parameter_name, parameter.defining_entity, template_type);
+                }
+            }
+
+            if !template_result.lower_bounds.is_empty() {
+                thrown_type_union =
+                    inferred_type_replacer::replace(&thrown_type_union, &template_result, context.codebase);
+            }
+        }
+
+        for atomic_type in thrown_type_union.types.iter() {
+            if !atomic_type.extends_or_implements(context.codebase, b"Throwable") {
+                continue;
+            }
+
+            for thrown_atomic in get_throw_type_atomics(atomic_type) {
+                if is_structural_throw_type(&thrown_atomic)
+                    && thrown_atomic.extends_or_implements(context.codebase, b"Throwable")
+                {
+                    let thrown_generic = PossiblyThrownGenericException {
+                        object_names: get_throw_type_object_names(context.codebase, &thrown_atomic),
+                        atomic_type: thrown_atomic,
+                        span,
+                    };
+                    block_context.possibly_thrown_generic_exceptions_for_too_wide.insert(thrown_generic);
+                } else {
+                    for exception_name in thrown_atomic.get_all_object_names() {
+                        block_context
+                            .possibly_thrown_exceptions_for_too_wide
+                            .entry(exception_name)
+                            .or_default()
+                            .insert(span);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn combine_loop_types(

@@ -76,12 +76,14 @@ glob 匹配会遵循 `[source.glob]` 下的项目级设置,因此像 `literal-se
 | `find-unused-expressions` | `true` | 报告其结果被丢弃的表达式,例如 `$a + $b;`。 |
 | `find-unused-definitions` | `true` | 报告从未被引用的私有定义。 |
 | `find-overly-wide-return-types` | `false` | 当声明的返回类型包含主体永远不会产生的分支时发出警告,例如总是返回字符串的函数声明为 `: string\|false`。自 1.20.0 起可用。 |
+| `find-overly-wide-throw-types` | `false` | 当文档中的 `@throws` 类型无法从函数或方法中逸出时发出警告。 |
 | `analyze-dead-code` | `false` | 分析看似不可达的代码。 |
 | `memoize-properties` | `true` | 跟踪字面量属性值以获得更精准的推断,代价是占用一些额外内存。 |
 | `allow-possibly-undefined-array-keys` | `true` | **已弃用。**允许访问可能不存在的键,而不报告。设为 `false` 时仅对带有单个字面量键的 `array<K, V>` 读取发出警告,且不会将类型扩展为 `T\|null`。请改用 `strict-array-index-existence`。 |
 | `check-throws` | `false` | 报告未捕获且未使用 `@throws` 文档说明的异常。 |
 | `check-dead-catch` | `false` | 报告与 `try` 块中任何已知异常都不匹配的 `catch` 子句。需要启用 `check-throws`;未记录的代码仍可能抛出分析器无法发现的异常。 |
 | `check-throw-type-covariance` | `false` | 检查重写和实现方法的 `@throws` 契约协变性。缺少该标签时按 `Throwable` 处理；无异常时使用 `@throws void`。 |
+| `strict-arithmetic` | `false` | 将可能溢出的整数运算视为可能产生浮点数，与 PHP 一致：`$int + 1` 为 `int\|finite-float`，因为 `PHP_INT_MAX + 1` 是浮点数。不会溢出的结果仍为 `int`：`int<0, 100> + 1`、`$i < $n` 之后的 `$i + 1`，以及 `count($array) + 1`，因为数组和字符串有大小上限。 |
 | `check-missing-override` | `false` | 报告重写方法上缺失的 `#[Override]` attribute(PHP 8.3+)。 |
 | `find-unused-parameters` | `false` | 报告从未被读取的参数。 |
 | `strict-list-index-checks` | `false` | 要求作为列表下标使用的整数必须可被证明非负。 |
@@ -138,7 +140,7 @@ class MyTest extends TestCase
 
 ## 异常过滤
 
-启用 `check-throws` 时,有两个选项可以让你跳过特定异常。
+启用 `check-throws` 或 `find-overly-wide-throw-types` 时,有两个选项可以让你跳过特定异常。
 
 | 选项 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -261,6 +263,7 @@ plugins = ["psl"]
 find-unused-expressions = true
 find-unused-definitions = true
 find-overly-wide-return-types = true
+find-overly-wide-throw-types = true
 analyze-dead-code = true
 check-throws = true
 check-dead-catch = true
@@ -338,7 +341,7 @@ function process(object $obj): mixed
 | `string-combination-threshold` | `u16` | `128` | 在泛化为 `string` 之前能跟踪的最大字面字符串数。 |
 | `integer-combination-threshold` | `u16` | `128` | 在泛化为 `int` 之前能跟踪的最大字面整数数。 |
 | `array-combination-threshold` | `u16` | `32` | 在合并之前能单独跟踪的最大封闭键控数组形状数。 |
-| `loop-assignment-depth-threshold` | `u8` | `1` | 循环不动点迭代的最大深度。`0` 表示禁用重新迭代。 |
+| `loop-assignment-depth-threshold` | `u8` | `2` | 循环不动点迭代的最大深度。`0` 表示禁用重新迭代。 |
 | `slow-file-warning-threshold-ms` | `u16` | `5000` | 单个源文件的分析耗时超过此毫秒数时发出警告。 |
 
 `string-concat-combination-threshold` 仍作为 `string-combination-threshold` 的别名被接受。
@@ -358,7 +361,7 @@ function process(object $obj): mixed
 - 公式大小是分析器回退到更简单推断之前的整体复杂度上限。
 - 字符串/整数合并上限限制在分析器扩展到 `string` 或 `int` 之前可跟踪的字面值数量。没有它,非常大的数组或 switch 语句会把合并代价推到 O(n²)。
 - 数组合并上限限制在类型合并过程中保持分离的封闭键控数组形状数。当过程式代码在不同分支上为同一变量积累大量略有差异的形状时,合并器会一直保留每一种,直到达到此阈值,然后将它们合并为一个泛化形状。对依赖非常精确的逐键收窄的代码,可调高它。 
-- 循环赋值深度上限限制循环分析器对每个循环主体运行多少次不动点迭代。当存在 `N` 个跨循环依赖链时,可能需要多达 `N` 次额外遍历,链末端的类型才能完全稳定;每次遍历都会重新分析整个主体。默认值 `1` 对几乎所有真实代码都足够。把它调到 `2` 或 `3` 适合需要对深度跨循环依赖链做非常精确收窄的代码库。`0` 表示完全禁用重新迭代,这是最快的设置,但可能让一些自依赖类型比所需更宽。
+- 循环赋值深度上限限制循环分析器对每个循环主体运行多少次不动点迭代。当存在 `N` 个跨循环依赖链时,可能需要多达 `N` 次额外遍历,链末端的类型才能完全稳定;每次遍历都会重新分析整个主体。默认值 `2` 对几乎所有真实代码都足够。把它调到 `3` 或 `4` 适合需要对深度跨循环依赖链做非常精确收窄的代码库。包含其他循环或位于其他循环内的循环会少一次遍历,但至少保留一次,因为嵌套循环的遍历次数会相乘。`0` 表示完全禁用重新迭代,这是最快的设置,但可能让一些自依赖类型比所需更宽。
 
 ### 示例
 

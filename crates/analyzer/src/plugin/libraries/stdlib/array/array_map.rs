@@ -15,17 +15,18 @@ use mago_codex::metadata::CodebaseMetadata;
 use mago_codex::ttype::add_union_type;
 use mago_codex::ttype::atomic::TAtomic;
 use mago_codex::ttype::atomic::array::TArray;
-use mago_codex::ttype::atomic::array::key::ArrayKey;
 use mago_codex::ttype::atomic::array::keyed::TKeyedArray;
 use mago_codex::ttype::atomic::array::list::TList;
 use mago_codex::ttype::combiner::CombinerOptions;
 use mago_codex::ttype::comparator::ComparisonResult;
 use mago_codex::ttype::comparator::union_comparator;
-use mago_codex::ttype::get_mixed;
+use mago_codex::ttype::get_array_parameters;
 use mago_codex::ttype::template::TemplateResult;
 use mago_codex::ttype::template::inferred_type_replacer;
 use mago_codex::ttype::union::TUnion;
 use mago_codex::ttype::wrap_atomic;
+use mago_syntax::cst::Expression;
+use mago_syntax::cst::Variable;
 use mago_word::Word;
 
 use crate::plugin::context::InvocationInfo;
@@ -110,12 +111,33 @@ impl FunctionReturnTypeProvider for ArrayMapProvider {
         } else {
             None
         };
-        let raw_return_type = declared_return_type.or(inferred_return_type)?.clone();
+        let mut raw_return_type = declared_return_type.or(inferred_return_type)?.clone();
 
         let array_type = context.get_expression_type(array_arg)?;
-        let array = array_type.get_single_array()?;
 
         let codebase = context.codebase();
+
+        if raw_return_type.has_template_types()
+            && let Some(metadata) = callback_metadata
+        {
+            let mut default_bounds = TemplateResult::default();
+            for parameter in metadata.parameters.iter().skip(1) {
+                if let (Some(type_metadata), Some(default_type)) = (&parameter.type_metadata, &parameter.default_type)
+                    && let [TAtomic::GenericParameter(generic)] = type_metadata.type_union.types.as_ref()
+                {
+                    default_bounds.add_lower_bound(
+                        generic.parameter_name,
+                        generic.defining_entity,
+                        default_type.type_union.clone(),
+                    );
+                }
+            }
+
+            if !default_bounds.lower_bounds.is_empty() {
+                raw_return_type = inferred_type_replacer::replace(&raw_return_type, &default_bounds, codebase);
+            }
+        }
+
         // Only a declared return type can reference the callback's parameter.
         let first_parameter_name = declared_return_type
             .and(callback_metadata)
@@ -157,7 +179,8 @@ impl FunctionReturnTypeProvider for ArrayMapProvider {
             inferred_type_replacer::replace(&return_type, &own_bounds, codebase)
         };
 
-        match array {
+        let map_array = |array: &TArray| match array {
+            _ if array.is_empty() => Some(TAtomic::Array(array.clone())),
             TArray::Keyed(keyed) if keyed.has_known_items() => {
                 let known_items = keyed.get_known_items()?;
                 let new_items: BTreeMap<_, _> = known_items
@@ -171,7 +194,7 @@ impl FunctionReturnTypeProvider for ArrayMapProvider {
                     result = result.with_parameters(Arc::clone(key_type), Arc::new(resolve_for(value_type)));
                 }
 
-                Some(wrap_atomic(TAtomic::Array(TArray::Keyed(result))))
+                Some(TAtomic::Array(TArray::Keyed(result)))
             }
             TArray::List(list) if list.known_elements.is_some() => {
                 let known_elements = list.known_elements.as_deref()?;
@@ -191,10 +214,21 @@ impl FunctionReturnTypeProvider for ArrayMapProvider {
                     non_empty: list.non_empty,
                 };
 
-                Some(wrap_atomic(TAtomic::Array(TArray::List(result))))
+                Some(TAtomic::Array(TArray::List(result)))
             }
             _ => None,
-        }
+        };
+
+        let mapped = array_type
+            .types
+            .iter()
+            .map(|atomic| match atomic {
+                TAtomic::Array(array) => map_array(array),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+
+        Some(TUnion::from_vec(mapped))
     }
 }
 
@@ -292,37 +326,78 @@ fn zip_input_arrays(
     invocation: &InvocationInfo<'_, '_, '_>,
     argument_count: usize,
 ) -> Option<TUnion> {
-    let array_count = argument_count - 1;
-    let mut tuple_items: BTreeMap<ArrayKey, (bool, TUnion)> = BTreeMap::new();
-    let mut all_inputs_non_empty = true;
+    let codebase = context.codebase();
+    let mut tuple_items: BTreeMap<usize, (bool, TUnion)> = BTreeMap::new();
+    let mut any_input_non_empty = false;
+    let (mut first_variable, mut same_variable) = (None, true);
+    let (mut first_size, mut same_size) = (None, true);
 
-    for offset in 0..array_count {
-        let array_arg = invocation.get_argument(offset + 1, &[])?;
-        let array_type = context.get_expression_type(array_arg)?;
-        let array = array_type.get_single_array()?;
+    for offset in 0..argument_count - 1 {
+        let argument = invocation.get_argument(offset + 1, &[])?;
+        let array_type = context.get_expression_type(argument)?;
 
-        let value_type = array_value_type(array);
-        all_inputs_non_empty &= match array {
-            TArray::List(list) => list.non_empty,
-            TArray::Keyed(keyed) => keyed.is_non_empty(),
+        let variable = match argument {
+            Expression::Variable(Variable::Direct(variable)) => Some(variable.name),
+            _ => None,
         };
+        let size = exact_size(array_type);
+        if offset == 0 {
+            (first_variable, first_size) = (variable, size);
+        }
+        same_variable &= variable.is_some() && variable == first_variable;
+        same_size &= size.is_some() && size == first_size;
 
-        tuple_items.insert(ArrayKey::Integer(offset as i64), (false, value_type.as_nullable()));
+        let mut value_type: Option<TUnion> = None;
+        let mut input_non_empty = true;
+        for atomic in array_type.types.as_ref() {
+            let TAtomic::Array(array) = atomic else {
+                return None;
+            };
+
+            let value = get_array_parameters(array, codebase).1;
+            value_type = Some(match value_type {
+                Some(existing) => add_union_type(existing, &value, codebase, CombinerOptions::default()),
+                None => value,
+            });
+            input_non_empty &= array.is_truthy();
+        }
+
+        any_input_non_empty |= input_non_empty;
+        tuple_items.insert(offset, (false, value_type?));
+    }
+
+    if !same_variable && !same_size {
+        tuple_items = tuple_items
+            .into_iter()
+            .map(|(offset, (optional, value_type))| (offset, (optional, value_type.as_nullable())))
+            .collect();
     }
 
     Some(wrap_atomic(TAtomic::Array(TArray::List(TList {
-        element_type: Arc::new(wrap_atomic(TAtomic::Array(TArray::Keyed(
-            TKeyedArray::new().with_known_items(tuple_items).with_non_empty(true),
-        )))),
+        element_type: Arc::new(wrap_atomic(TAtomic::Array(TArray::List(TList::from_known_elements(tuple_items))))),
         known_elements: None,
         known_count: None,
-        non_empty: all_inputs_non_empty,
+        non_empty: any_input_non_empty,
     }))))
 }
 
-fn array_value_type(array: &TArray) -> TUnion {
+fn exact_size(array_type: &TUnion) -> Option<usize> {
+    let [TAtomic::Array(array)] = array_type.types.as_ref() else {
+        return None;
+    };
+
     match array {
-        TArray::List(list) => (*list.element_type).clone(),
-        TArray::Keyed(keyed) => keyed.get_value_type().cloned().unwrap_or_else(get_mixed),
+        _ if array.is_empty() => Some(0),
+        TArray::List(list) if list.element_type.is_never() => list
+            .known_elements
+            .as_ref()
+            .filter(|elements| elements.values().all(|(optional, _)| !optional))
+            .map(|elements| elements.len()),
+        TArray::Keyed(keyed) if keyed.parameters.is_none() => keyed
+            .known_items
+            .as_ref()
+            .filter(|items| items.values().all(|(optional, _)| !optional))
+            .map(|items| items.len()),
+        _ => None,
     }
 }

@@ -1,11 +1,13 @@
 use mago_bytes::BytesDisplay;
 use mago_names::kind::NameKind;
+use mago_php_version::feature::Feature;
 use mago_reporting::Annotation;
 use mago_reporting::Issue;
 use mago_span::HasSpan;
 use mago_span::Span;
 use mago_syntax::cst::Declare;
 use mago_syntax::cst::Expression;
+use mago_syntax::cst::Global;
 use mago_syntax::cst::Goto;
 use mago_syntax::cst::Inline;
 use mago_syntax::cst::InlineKind;
@@ -17,11 +19,15 @@ use mago_syntax::cst::Node;
 use mago_syntax::cst::Program;
 use mago_syntax::cst::Sequence;
 use mago_syntax::cst::Statement;
+use mago_syntax::cst::Static;
+use mago_syntax::cst::Unset;
 use mago_syntax::cst::UseItem;
 use mago_syntax::cst::UseItems;
 use mago_syntax::cst::UseType;
+use mago_syntax::cst::Variable;
 use mago_syntax::walker::Walker;
 
+use crate::internal::checker::check_this_variable;
 use crate::internal::consts::DECLARE_DIRECTIVES;
 use crate::internal::consts::ENCODING_DECLARE_DIRECTIVE;
 use crate::internal::consts::STRICT_TYPES_DECLARE_DIRECTIVE;
@@ -41,16 +47,23 @@ pub fn check_top_level_statements<'ast, 'arena>(
     program: &'ast Program<'arena>,
     context: &mut Context<'_, 'ast, 'arena>,
 ) {
+    let allow_empty_statements = context.version.is_supported(Feature::EmptyStatementsBeforeStrictTypes);
     let mut index = 0;
     let mut before = vec![];
+    let mut previous = None;
 
     for statement in &program.statements {
-        if !matches!(
-            statement,
-            Statement::Declare(_)
-                | Statement::OpeningTag(_)
-                | Statement::Inline(Inline { kind: InlineKind::Shebang, .. })
-        ) {
+        let is_empty = allow_empty_statements && is_empty_statement(statement, previous);
+        previous = Some(statement);
+
+        if !is_empty
+            && !matches!(
+                statement,
+                Statement::Declare(_)
+                    | Statement::OpeningTag(_)
+                    | Statement::Inline(Inline { kind: InlineKind::Shebang, .. })
+            )
+        {
             index += 1;
 
             before.push(statement.span());
@@ -83,15 +96,21 @@ pub fn check_top_level_statements<'ast, 'arena>(
 
     let mut index = 0;
     let mut before = vec![];
+    let mut previous = None;
 
     for statement in &program.statements {
-        if !matches!(
-            statement,
-            Statement::Declare(_)
-                | Statement::Namespace(_)
-                | Statement::OpeningTag(_)
-                | Statement::Inline(Inline { kind: InlineKind::Shebang, .. })
-        ) {
+        let is_empty = is_empty_statement(statement, previous);
+        previous = Some(statement);
+
+        if !is_empty
+            && !matches!(
+                statement,
+                Statement::Declare(_)
+                    | Statement::Namespace(_)
+                    | Statement::OpeningTag(_)
+                    | Statement::Inline(Inline { kind: InlineKind::Shebang, .. })
+            )
+        {
             index += 1;
 
             before.push(statement.span());
@@ -191,6 +210,18 @@ pub fn check_top_level_statements<'ast, 'arena>(
                 }
             }
         }
+    }
+}
+
+#[inline]
+fn is_empty_statement(statement: &Statement<'_>, previous: Option<&Statement<'_>>) -> bool {
+    match statement {
+        Statement::Noop(_) | Statement::ClosingTag(_) => true,
+        Statement::Inline(inline) => {
+            matches!(previous, Some(Statement::ClosingTag(_)))
+                && matches!(inline.value, [b'\n'] | [b'\r', b'\n'] | [b'\r'])
+        }
+        _ => false,
     }
 }
 
@@ -337,7 +368,13 @@ fn check_use_statements(statements: &Sequence<'_, Statement<'_>>, context: &mut 
 
         for (kind, item) in items {
             let alias = match &item.alias {
-                Some(alias) => alias.identifier.value,
+                Some(alias) => {
+                    if item.name.last_segment().eq_ignore_ascii_case(b"AllowDynamicProperties") {
+                        context.allow_dynamic_properties_aliased = true;
+                    }
+
+                    alias.identifier.value
+                }
                 None => item.name.last_segment(),
             };
 
@@ -391,10 +428,14 @@ fn use_type_kind(r#type: &UseType) -> NameKind {
 
 #[inline]
 pub fn check_goto<'ast, 'arena>(goto: &'ast Goto<'arena>, context: &mut Context<'_, 'ast, 'arena>) {
-    let all_labels = Node::Program(context.program)
-        .filter_map(|node| if let Node::Label(label) = node { Some(*label) } else { None });
+    let program = context.program;
+    let (label_names, all_labels) = context.labels.get_or_insert_with(|| {
+        let labels =
+            Node::Program(program).filter_map(|node| if let Node::Label(label) = node { Some(*label) } else { None });
+        (labels.iter().map(|label| label.name.value).collect(), labels)
+    });
 
-    if all_labels.iter().any(|l| l.name.value == goto.label.value) {
+    if label_names.contains(goto.label.value) {
         return;
     }
 
@@ -433,4 +474,29 @@ pub fn check_goto<'ast, 'arena>(goto: &'ast Goto<'arena>, context: &mut Context<
     }
 
     context.report(issue);
+}
+
+#[inline]
+pub fn check_global(global: &Global, context: &mut Context<'_, '_, '_>) {
+    for variable in &global.variables {
+        if let Variable::Direct(variable) = variable {
+            check_this_variable(variable, "Cannot use `$this` as a global variable.", context);
+        }
+    }
+}
+
+#[inline]
+pub fn check_static(r#static: &Static, context: &mut Context<'_, '_, '_>) {
+    for item in &r#static.items {
+        check_this_variable(item.variable(), "Cannot use `$this` as a static variable.", context);
+    }
+}
+
+#[inline]
+pub fn check_unset(unset: &Unset, context: &mut Context<'_, '_, '_>) {
+    for value in &unset.values {
+        if let Expression::Variable(Variable::Direct(variable)) = value {
+            check_this_variable(variable, "Cannot unset `$this`.", context);
+        }
+    }
 }

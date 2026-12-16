@@ -55,6 +55,16 @@ impl TInteger {
         }
     }
 
+    /// The same set of ints, with a half-open range that reaches the end of the int range dropped
+    /// (`int<min, PHP_INT_MAX>` is `int`).
+    #[must_use]
+    pub const fn normalized(self) -> Self {
+        match self {
+            TInteger::From(i64::MIN) | TInteger::To(i64::MAX) => TInteger::Unspecified,
+            integer => integer,
+        }
+    }
+
     /// Creates the most specific integer type possible from optional lower and upper bounds.
     #[inline]
     #[must_use]
@@ -1027,13 +1037,13 @@ impl Mul for TInteger {
                 Ordering::Less => Range(l.saturating_mul(t), l.saturating_mul(f)),
                 Ordering::Equal => Literal(0),
             },
-            (From(f1), From(f2)) => {
-                if f1 >= 0 && f2 >= 0 {
-                    From(f1.saturating_mul(f2))
-                } else {
-                    Unspecified
-                }
-            }
+            (From(f1), From(f2)) if f1 >= 0 && f2 >= 0 => From(f1.saturating_mul(f2)),
+            (From(f), To(t)) | (To(t), From(f)) if f >= 0 && t <= 0 => To(f.saturating_mul(t)),
+            (To(t1), To(t2)) if t1 <= 0 && t2 <= 0 => From(t1.saturating_mul(t2)),
+            (From(f), Range(a, _)) | (Range(a, _), From(f)) if f >= 0 && a >= 0 => From(f.saturating_mul(a)),
+            (From(f), Range(_, b)) | (Range(_, b), From(f)) if f >= 0 && b <= 0 => To(f.saturating_mul(b)),
+            (To(t), Range(a, _)) | (Range(a, _), To(t)) if t <= 0 && a >= 0 => To(t.saturating_mul(a)),
+            (To(t), Range(_, b)) | (Range(_, b), To(t)) if t <= 0 && b <= 0 => From(t.saturating_mul(b)),
             (Range(f1, t1), Range(f2, t2)) => {
                 let p1 = f1.saturating_mul(f2);
                 let p2 = f1.saturating_mul(t2);
@@ -1145,7 +1155,8 @@ impl Rem for TInteger {
                         Unspecified
                     } else {
                         // Result is in the range (-|n|, |n|).
-                        Range(-(n.abs() - 1), n.abs() - 1)
+                        let bound = (n.unsigned_abs() - 1) as i64;
+                        Range(-bound, bound)
                     }
                 }
                 From(_) => {
@@ -1176,14 +1187,7 @@ impl Rem for TInteger {
             },
             (_, Unspecified) => Unspecified,
             (_, rhs) if rhs.can_be_zero() => Unspecified,
-            (Literal(l1), Literal(l2)) => {
-                if l1 == i64::MIN && l2 == -1 {
-                    Unspecified
-                } else {
-                    #[allow(clippy::modulo_arithmetic)]
-                    Literal(l1 % l2)
-                }
-            }
+            (Literal(l1), Literal(l2)) => Literal(l1.wrapping_rem(l2)),
             (_, Literal(1 | -1)) => Literal(0),
             (Literal(l), From(f)) => {
                 if f > 0 {
@@ -1207,19 +1211,19 @@ impl Rem for TInteger {
                 }
             }
             (To(t), Literal(l)) => {
-                let abs_l = l.abs();
+                let bound = (l.unsigned_abs() - 1) as i64;
 
-                if t <= 0 { Range(-(abs_l - 1), 0) } else { Range(-(abs_l - 1), abs_l - 1) }
+                if t <= 0 { Range(-bound, 0) } else { Range(-bound, bound) }
             }
             (Range(f, t), Literal(l)) => {
-                let v = l.abs();
+                let bound = (l.unsigned_abs() - 1) as i64;
 
                 if f >= 0 {
-                    Range(0, (v - 1).min(t))
+                    Range(0, bound.min(t))
                 } else if t <= 0 {
-                    Range((-(v - 1)).max(f), 0)
+                    Range((-bound).max(f), 0)
                 } else {
-                    Range(-(v - 1), v - 1)
+                    Range(-bound, bound)
                 }
             }
             _ => Unspecified,
@@ -1642,7 +1646,7 @@ mod tests {
         assert_eq!(TInteger::Literal(10) % TInteger::Literal(0), TInteger::Unspecified);
         assert_eq!(TInteger::Literal(10) % TInteger::Range(-1, 1), TInteger::Unspecified);
         assert_eq!(TInteger::Literal(100) % TInteger::Range(2, 5), TInteger::Unspecified);
-        assert_eq!(TInteger::Literal(i64::MIN) % TInteger::Literal(-1), TInteger::Unspecified);
+        assert_eq!(TInteger::Literal(i64::MIN) % TInteger::Literal(-1), TInteger::Literal(0));
         assert_eq!(TInteger::Unspecified % TInteger::Literal(5), TInteger::Range(-4, 4));
         assert_eq!(TInteger::Unspecified % TInteger::Range(1, 10), TInteger::Range(-9, 9));
         assert_eq!(TInteger::Unspecified % TInteger::From(5), TInteger::Unspecified);
@@ -1886,7 +1890,7 @@ mod tests {
     fn test_modulo_overflow_protection() {
         let min = TInteger::Literal(i64::MIN);
 
-        assert_eq!(min % TInteger::Literal(-1), TInteger::Unspecified);
+        assert_eq!(min % TInteger::Literal(-1), TInteger::Literal(0));
 
         let _ = min % TInteger::Literal(2);
         let result = TInteger::Literal(i64::MIN) % TInteger::From(-10);

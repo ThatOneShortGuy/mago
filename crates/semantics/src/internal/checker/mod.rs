@@ -1,5 +1,8 @@
+use mago_reporting::Annotation;
+use mago_reporting::Issue;
 use mago_span::HasSpan;
 use mago_syntax::cst::Block;
+use mago_syntax::cst::DirectVariable;
 use mago_syntax::cst::Hint;
 
 use crate::internal::consts::CALL_MAGIC_METHOD;
@@ -52,8 +55,8 @@ type MagicMethodSemantic = (&'static [u8], Option<usize>, bool, bool, bool);
 
 const MAGIC_METHOD_SEMANTICS: &[MagicMethodSemantic] = &[
     (CONSTRUCTOR_MAGIC_METHOD, None, false, false, false),
-    (DESTRUCTOR_MAGIC_METHOD, None, false, false, false),
-    (CLONE_MAGIC_METHOD, None, false, false, true),
+    (DESTRUCTOR_MAGIC_METHOD, Some(0), false, false, false),
+    (CLONE_MAGIC_METHOD, Some(0), false, false, true),
     (CALL_MAGIC_METHOD, Some(2), true, false, true),
     (CALL_STATIC_MAGIC_METHOD, Some(2), true, true, true),
     (GET_MAGIC_METHOD, Some(1), true, false, true),
@@ -182,4 +185,17 @@ fn hint_contains_generator(context: &mut Context<'_, '_, '_>, hint: &Hint) -> bo
         }
         _ => false,
     }
+}
+
+#[inline]
+fn check_this_variable(variable: &DirectVariable, message: &str, context: &mut Context<'_, '_, '_>) {
+    if variable.name != b"$this" {
+        return;
+    }
+
+    context.report(
+        Issue::error(message.to_string())
+            .with_annotation(Annotation::primary(variable.span()).with_message("`$this` used here."))
+            .with_note("`$this` always refers to the current object, and it cannot be bound to another value."),
+    );
 }

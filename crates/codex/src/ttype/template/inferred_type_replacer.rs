@@ -33,6 +33,23 @@ pub fn replace(union: &TUnion, template_result: &TemplateResult, codebase: &Code
     replace_with_polarity(union, template_result, codebase, Variance::Covariant)
 }
 
+fn projected_bound(
+    parameter_name: Word,
+    constraint: &TUnion,
+    template_result: &TemplateResult,
+    codebase: &CodebaseMetadata,
+    polarity: Variance,
+) -> TUnion {
+    if constraint.is_mixed() {
+        return get_mixed();
+    }
+
+    let mut without_projection = template_result.clone();
+    without_projection.projections.remove(&parameter_name);
+
+    replace_with_polarity(constraint, &without_projection, codebase, polarity)
+}
+
 #[must_use]
 pub fn replace_with_polarity(
     union: &TUnion,
@@ -52,7 +69,10 @@ pub fn replace_with_polarity(
         if let Some(projection) = template_result.projections.get(parameter_name).copied() {
             match projection.project(polarity) {
                 Some(true) => {}
-                Some(false) => return union.clone_with_types(get_mixed().types.into_owned()),
+                Some(false) => {
+                    let bound = projected_bound(*parameter_name, constraint, template_result, codebase, polarity);
+                    return union.clone_with_types(bound.types.into_owned());
+                }
                 None => return union.clone_with_types(get_never().types.into_owned()),
             }
         }
@@ -64,8 +84,23 @@ pub fn replace_with_polarity(
             constraint,
             intersection_types.as_ref(),
             template_result,
+            polarity,
         )
-        .map_or_else(|| union.clone(), |replacement| union.clone_with_types(replacement.types.into_owned()));
+        .map_or_else(
+            || union.clone(),
+            |replacement| {
+                let ignore_nullable_issues = replacement.ignore_nullable_issues();
+                let ignore_falsable_issues = replacement.ignore_falsable_issues();
+                let mut replaced = union.clone_with_types(replacement.types.into_owned());
+                if ignore_nullable_issues {
+                    replaced.set_ignore_nullable_issues(true);
+                }
+                if ignore_falsable_issues {
+                    replaced.set_ignore_falsable_issues(true);
+                }
+                replaced
+            },
+        );
     }
 
     let mut new_types = Vec::with_capacity(union.types.len());
@@ -85,7 +120,9 @@ pub fn replace_with_polarity(
                     match projection.project(polarity) {
                         Some(true) => {}
                         Some(false) => {
-                            new_types.extend(get_mixed().types.into_owned());
+                            let bound =
+                                projected_bound(*parameter_name, constraint, template_result, codebase, polarity);
+                            new_types.extend(bound.types.into_owned());
                             continue;
                         }
                         None => {
@@ -102,6 +139,7 @@ pub fn replace_with_polarity(
                     constraint,
                     intersection_types.as_ref(),
                     template_result,
+                    polarity,
                 );
 
                 if let Some(template_type) = template_type {
@@ -132,6 +170,13 @@ pub fn replace_with_polarity(
                                 TClassLikeString::OfType {
                                     kind: *kind,
                                     constraint: Arc::new(template_type_part.clone()),
+                                },
+                            )));
+                        } else if let TAtomic::Object(TObject::Enum(enum_object)) = template_type_part {
+                            class_template_types.push(TAtomic::Scalar(TScalar::ClassLikeString(
+                                TClassLikeString::OfType {
+                                    kind: *kind,
+                                    constraint: Arc::new(TAtomic::Object(TObject::new_enum(enum_object.name))),
                                 },
                             )));
                         } else if let TAtomic::GenericParameter(TGenericParameter {
@@ -187,6 +232,7 @@ fn replace_template_parameter(
     constraint: &TUnion,
     intersection_types: Option<&Vec<TAtomic>>,
     template_result: &TemplateResult,
+    polarity: Variance,
 ) -> Option<TUnion> {
     let inferred_lower_bounds = &template_result.lower_bounds;
     let mut template_type = None;
@@ -194,7 +240,9 @@ fn replace_template_parameter(
         get_root_template_type(inferred_lower_bounds, parameter_name, defining_entity, HashSet::default(), codebase);
 
     if let Some(traversed_type) = traversed_type {
-        let mut template_type_inner = if !constraint.is_mixed() && traversed_type.is_mixed() {
+        let mut template_type_inner = if !constraint.is_mixed()
+            && (traversed_type.is_mixed() || (polarity == Variance::Contravariant && traversed_type.is_placeholder()))
+        {
             if constraint.is_array_key() { wrap_atomic(TAtomic::Scalar(TScalar::ArrayKey)) } else { constraint.clone() }
         } else {
             traversed_type
@@ -202,27 +250,37 @@ fn replace_template_parameter(
 
         if let Some(intersection_types) = intersection_types {
             if template_type_inner.types.iter().any(TType::can_be_intersected) {
-                let replaced_intersection_parts: Vec<TAtomic> = intersection_types
-                    .iter()
-                    .cloned()
-                    .map(|part| replace_atomic(part, template_result, codebase, Variance::Covariant))
-                    .collect();
+                for part in intersection_types {
+                    let replaced_part = match part {
+                        TAtomic::GenericParameter(_) => replace(&wrap_atomic(part.clone()), template_result, codebase),
+                        _ => wrap_atomic(replace_atomic(part.clone(), template_result, codebase, Variance::Covariant)),
+                    };
 
-                for atomic_template_type in template_type_inner.types.to_mut() {
-                    if matches!(
-                        atomic_template_type,
-                        TAtomic::Object(TObject::Named(_)) | TAtomic::Iterable(_) | TAtomic::GenericParameter(_)
-                    ) {
-                        for part in &replaced_intersection_parts {
-                            atomic_template_type.add_intersection_type(part.clone());
+                    // Distribute a union part over its members, so `T&(A|B)` becomes `(T&A)|(T&B)`.
+                    let mut distributed_types = Vec::with_capacity(template_type_inner.types.len());
+                    for atomic_template_type in template_type_inner.types.iter() {
+                        if !matches!(
+                            atomic_template_type,
+                            TAtomic::Object(TObject::Named(_)) | TAtomic::Iterable(_) | TAtomic::GenericParameter(_)
+                        ) {
+                            distributed_types.push(atomic_template_type.clone());
+                            continue;
+                        }
+
+                        for part_member in replaced_part.types.iter() {
+                            let mut intersected_type = atomic_template_type.clone();
+                            intersected_type.add_intersection_type(part_member.clone());
+                            distributed_types.push(intersected_type);
                         }
                     }
+
+                    template_type_inner = template_type_inner.clone_with_types(distributed_types);
                 }
             } else {
                 for part in intersection_types {
                     let part_type = replace(&wrap_atomic(part.clone()), template_result, codebase);
-                    template_type_inner =
-                        intersect_union_types(&template_type_inner, &part_type, codebase).unwrap_or_else(get_never);
+                    template_type_inner = intersect_union_types(&template_type_inner, &part_type, codebase)
+                        .unwrap_or_else(|| if part_type.is_objecty() { part_type } else { get_never() });
                 }
             }
         }
@@ -312,11 +370,42 @@ fn replace_atomic(
                 *parameter = replace_with_polarity(parameter, template_result, codebase, polarity);
             }
         }
+        TAtomic::Object(TObject::WithProperties(shape)) => {
+            for (_, property_type) in shape.known_properties.values_mut() {
+                *property_type = replace_with_polarity(property_type, template_result, codebase, polarity);
+            }
+        }
         TAtomic::Object(TObject::Named(named_object)) => {
+            // An argument that is a projected template (`Box<T>` read through `Collection<*>`)
+            // keeps the projection: `*` and `covariant` take no writes, `contravariant` no reads.
+            let mut projected = vec![];
             if let Some(type_parameters) = named_object.get_type_parameters_mut() {
-                for parameter in type_parameters {
+                for (offset, parameter) in type_parameters.iter_mut().enumerate() {
+                    if let [TAtomic::GenericParameter(generic)] = parameter.types.as_ref()
+                        && let Some(projection) = template_result.projections.get(&generic.parameter_name).copied()
+                        && !projection.is_invariant()
+                    {
+                        projected
+                            .push((offset, if projection.is_bivariant() { Variance::Covariant } else { projection }));
+                    }
+
                     *parameter = replace_with_polarity(parameter, template_result, codebase, polarity);
                 }
+            }
+
+            if !projected.is_empty() {
+                let length = named_object.get_type_parameters().map_or(0, <[TUnion]>::len);
+                let mut variances =
+                    named_object.variances.as_deref().cloned().unwrap_or_else(|| vec![Variance::Invariant; length]);
+                for (offset, variance) in projected {
+                    if let Some(slot) = variances.get_mut(offset)
+                        && slot.is_invariant()
+                    {
+                        *slot = variance;
+                    }
+                }
+
+                named_object.variances = Some(Box::new(variances));
             }
 
             if let Some(intersection_types) = named_object.get_intersection_types_mut() {

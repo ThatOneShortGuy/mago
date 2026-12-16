@@ -7,6 +7,8 @@ use mago_codex::metadata::property::PropertyMetadata;
 use mago_codex::metadata::property_hook::PropertyHookMetadata;
 use mago_codex::ttype::TType;
 use mago_codex::ttype::atomic::TAtomic;
+use mago_codex::ttype::atomic::object::TObject;
+use mago_codex::ttype::atomic::object::named::TNamedObject;
 use mago_codex::ttype::combine_union_types;
 use mago_codex::ttype::combiner::CombinerOptions;
 use mago_codex::ttype::comparator::ComparisonResult;
@@ -231,11 +233,7 @@ pub fn handle_return_value<'ctx, A>(
                 &mut expected_type,
                 &TypeExpansionOptions {
                     self_class: block_context.scope.get_class_like_name(),
-                    static_class_type: if let Some(calling_class) = block_context.scope.get_class_like_name() {
-                        StaticClassType::Name(calling_class)
-                    } else {
-                        StaticClassType::None
-                    },
+                    static_class_type: get_declared_static_class_type(block_context),
                     ..Default::default()
                 },
             );
@@ -299,7 +297,12 @@ pub fn handle_return_value<'ctx, A>(
     }
 
     if let Some(return_value) = return_value {
-        if expected_return_type.is_mixed() {
+        if expected_return_type.is_mixed()
+            && !expected_return_type
+                .types
+                .iter()
+                .any(|atomic| matches!(atomic, TAtomic::Mixed(mixed) if !mixed.is_vanilla()))
+        {
             return;
         }
 
@@ -327,7 +330,9 @@ pub fn handle_return_value<'ctx, A>(
             return;
         }
 
-        if inferred_return_type.is_mixed() && !returns_declared_parameter_variable(return_value, &expected_return_type)
+        if inferred_return_type.is_mixed()
+            && !expected_return_type.is_mixed()
+            && !returns_declared_parameter_variable(return_value, &expected_return_type)
         {
             context.collector.report_with_code(
                 IssueCode::MixedReturnStatement,
@@ -351,14 +356,16 @@ pub fn handle_return_value<'ctx, A>(
             return;
         }
 
+        let ignore_nullable = inferred_return_type.ignore_nullable_issues() && !inferred_return_type.is_null();
+        let ignore_falsable = inferred_return_type.ignore_falsable_issues() && !inferred_return_type.is_false();
         let mut union_comparison_result = ComparisonResult::new();
 
         let is_contained_by = is_contained_by(
             context.codebase,
             &inferred_return_type,
             &expected_return_type,
-            inferred_return_type.ignore_nullable_issues(),
-            inferred_return_type.ignore_falsable_issues(),
+            ignore_nullable,
+            ignore_falsable,
             false,
             &mut union_comparison_result,
         );
@@ -371,7 +378,7 @@ pub fn handle_return_value<'ctx, A>(
         let inferred_return_type_str = inferred_return_type.get_id();
 
         if inferred_return_type.is_nullable()
-            && !inferred_return_type.ignore_nullable_issues()
+            && !ignore_nullable
             && !expected_return_type.is_nullable()
             && !expected_return_type.has_template()
         {
@@ -399,8 +406,9 @@ pub fn handle_return_value<'ctx, A>(
         }
 
         if inferred_return_type.is_falsable()
-            && !inferred_return_type.ignore_falsable_issues()
+            && !ignore_falsable
             && !expected_return_type.is_falsable()
+            && !expected_return_type.types.iter().any(TAtomic::is_general_bool)
             && !expected_return_type.has_template()
         {
             context.collector.report_with_code(
@@ -601,13 +609,15 @@ fn handle_property_hook_return<'ctx, A>(
         return;
     }
 
+    let ignore_nullable = inferred_return_type.ignore_nullable_issues() && !inferred_return_type.is_null();
+    let ignore_falsable = inferred_return_type.ignore_falsable_issues() && !inferred_return_type.is_false();
     let mut comparison_result = ComparisonResult::new();
     if is_contained_by(
         context.codebase,
         &inferred_return_type,
         &expected_return_type,
-        inferred_return_type.ignore_nullable_issues(),
-        inferred_return_type.ignore_falsable_issues(),
+        ignore_nullable,
+        ignore_falsable,
         false,
         &mut comparison_result,
     ) {
@@ -618,7 +628,7 @@ fn handle_property_hook_return<'ctx, A>(
     let inferred_str = inferred_return_type.get_id();
 
     if inferred_return_type.is_nullable()
-        && !inferred_return_type.ignore_nullable_issues()
+        && !ignore_nullable
         && !expected_return_type.is_nullable()
         && !expected_return_type.has_template()
     {
@@ -637,8 +647,9 @@ fn handle_property_hook_return<'ctx, A>(
     }
 
     if inferred_return_type.is_falsable()
-        && !inferred_return_type.ignore_falsable_issues()
+        && !ignore_falsable
         && !expected_return_type.is_falsable()
+        && !expected_return_type.types.iter().any(TAtomic::is_general_bool)
         && !expected_return_type.has_template()
     {
         context.collector.report_with_code(
@@ -815,6 +826,30 @@ where
         Some(generator_return) => Some((generator_return, true)),
         None => Some((get_mixed(), false)),
     }
+}
+
+fn get_declared_static_class_type(block_context: &BlockContext<'_>) -> StaticClassType {
+    let Some(class) = block_context.scope.get_class_like() else {
+        return StaticClassType::None;
+    };
+
+    if !class.template_types.values().any(|template| template.default.is_some()) {
+        return StaticClassType::Name(class.name);
+    }
+
+    let type_parameters = class
+        .template_types
+        .values()
+        .map(|template| {
+            let mut constraint = template.constraint.clone();
+            constraint.set_from_unspecified_template(true);
+            constraint
+        })
+        .collect();
+
+    StaticClassType::Object(TObject::Named(
+        TNamedObject::new_this(class.original_name).with_type_parameters(Some(type_parameters)),
+    ))
 }
 
 #[cfg(test)]

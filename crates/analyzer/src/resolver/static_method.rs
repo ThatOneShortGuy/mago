@@ -1,3 +1,4 @@
+use foldhash::HashSet;
 use mago_allocator::Arena;
 use std::sync::Arc;
 
@@ -31,17 +32,22 @@ use crate::context::block::BlockContext;
 use crate::error::AnalysisError;
 use crate::resolver::class_name::ResolutionOrigin;
 use crate::resolver::class_name::ResolvedClassname;
+use crate::resolver::class_name::report_deprecated_class_reference;
 use crate::resolver::class_name::resolve_classnames_from_expression;
 use crate::resolver::method::MethodResolutionResult;
 use crate::resolver::method::ResolvedMethod;
 use crate::resolver::method::UndocumentedMethod;
 use crate::resolver::method::UnresolvedMethod;
+use crate::resolver::method::collect_asserted_descendant_method_references;
 use crate::resolver::method::report_magic_call_without_call_method;
 use crate::resolver::method::report_non_existent_method;
 use crate::resolver::method::report_possibly_missing_magic_call;
+use crate::resolver::method::specialize_mixin_object;
+use crate::resolver::method::type_has_method_assertion;
 use crate::resolver::selector::resolve_member_selector;
 use crate::utils::names::display_class_like_name;
 use crate::utils::names::display_method_name;
+use crate::utils::symbol_existence::is_static_method_proven;
 use crate::visibility::check_method_visibility_by_id;
 use crate::visibility::is_method_visible_by_id;
 use crate::visibility::private_member_scope;
@@ -68,13 +74,16 @@ where
     let mut result = MethodResolutionResult::default();
 
     let class_resolutions = resolve_classnames_from_expression(context, block_context, artifacts, class_expr, false)?;
+    report_deprecated_class_reference(context, block_context, class_expr);
     if let Some(class_type) = artifacts.get_expression_type(class_expr)
         && class_type.is_nullable()
+        && !class_type.ignore_nullable_issues()
     {
         result.encountered_null = true;
     }
     let selector_resolutions = resolve_member_selector(context, block_context, artifacts, method_selector, false)?;
 
+    let mut asserted_descendant_method_references = Vec::new();
     let mut method_names = vec![];
     for selector in &selector_resolutions {
         if selector.is_dynamic() {
@@ -87,6 +96,11 @@ where
         }
     }
 
+    let receiver_type = artifacts
+        .get_expression_type(class_expr)
+        .filter(|receiver_type| receiver_type.types.iter().any(|atomic| matches!(atomic, TAtomic::Object(_))))
+        .cloned();
+
     for resolved_classname in &class_resolutions {
         if resolved_classname.is_possibly_invalid() {
             result.has_ambiguous_target = true;
@@ -98,6 +112,18 @@ where
         }
 
         for method_name in &method_names {
+            let receiver_objects_with_method = || {
+                receiver_type.iter().flat_map(|receiver_type| receiver_type.types.iter()).filter_map(|atomic| {
+                    match atomic {
+                        TAtomic::Object(object) if type_has_method_assertion(object, method_name.as_bytes()) => {
+                            Some(object)
+                        }
+                        _ => None,
+                    }
+                })
+            };
+
+            let proven_by_receiver = receiver_objects_with_method().next().is_some();
             let resolved_methods = resolve_method_from_classname(
                 context,
                 block_context,
@@ -109,10 +135,40 @@ where
                 &mut result,
                 method_selector,
                 access_span,
+                proven_by_receiver,
             );
+
+            if resolved_methods.is_empty() && proven_by_receiver {
+                for object in receiver_objects_with_method() {
+                    collect_asserted_descendant_method_references(
+                        context,
+                        block_context,
+                        object,
+                        *method_name,
+                        &mut asserted_descendant_method_references,
+                    );
+                }
+            }
+
+            if resolved_methods.is_empty()
+                && resolved_classname.is_static()
+                && let Some(class_name) = resolved_classname.fqcn
+            {
+                collect_asserted_descendant_method_references(
+                    context,
+                    block_context,
+                    &TObject::Named(TNamedObject::new_static(class_name)),
+                    *method_name,
+                    &mut asserted_descendant_method_references,
+                );
+            }
 
             result.resolved_methods.extend(resolved_methods);
         }
+    }
+
+    for method_id in asserted_descendant_method_references {
+        artifacts.symbol_references.add_reference_for_method_call(&block_context.scope, &method_id);
     }
 
     if let Some(editor) = &mut artifacts.editor {
@@ -141,6 +197,7 @@ fn resolve_method_from_classname<'ctx, 'arena, A>(
     result: &mut MethodResolutionResult,
     selector: &ClassLikeMemberSelector<'arena>,
     access_span: Span,
+    proven_by_receiver: bool,
 ) -> Vec<ResolvedMethod>
 where
     A: Arena,
@@ -320,22 +377,33 @@ where
         }
     }
 
-    // If method not found, try to find in mixins
+    // If method not found, try to find in the mixins of the class or of a member of its intersection
     if resolved_methods.is_empty()
-        && let Some(fq_class_id) = first_class_id
-        && let Some(class_metadata) = context.codebase.get_class_like_by_name(fq_class_id)
-        && !class_metadata.mixins.is_empty()
+        && let Some((fq_class_id, class_metadata)) = classname
+            .fqcn
+            .into_iter()
+            .chain(classname.intersections.iter().filter_map(|intersection| intersection.fqcn))
+            .filter_map(|id| context.codebase.get_class_like_by_name(id).map(|metadata| (id, metadata)))
+            .find(|(_, metadata)| !metadata.mixins.is_empty())
     {
-        let host = TObject::Named(TNamedObject::new(class_metadata.original_name));
+        let host = match classname.get_object_type(context.codebase) {
+            TAtomic::Object(TObject::Named(named))
+                if named.name.as_bytes().eq_ignore_ascii_case(fq_class_id.as_bytes()) =>
+            {
+                TObject::Named(named)
+            }
+            _ => TObject::Named(TNamedObject::new(class_metadata.original_name)),
+        };
         let mixin_methods = find_static_method_in_mixins(
             context,
             block_context,
             &host,
+            Some(class_metadata),
             &class_metadata.mixins,
             method_name,
             selector,
             access_span,
-            0,
+            &mut HashSet::from_iter([class_metadata.name]),
         );
 
         if let Some(mixin_classname) = mixin_methods.first().map(|resolved_method| resolved_method.classname)
@@ -398,7 +466,9 @@ where
                         result.encountered_mixed |= has_incomplete_hierarchy;
                     } else if has_incomplete_hierarchy {
                         result.encountered_mixed = true;
-                    } else {
+                    } else if !proven_by_receiver
+                        && (!classname.is_static() || !is_static_method_proven(block_context, method_name))
+                    {
                         result.has_invalid_target = true;
                         report_non_existent_method(context, class_span, method_span, fq_class_id, method_name);
                     }
@@ -619,6 +689,8 @@ where
             TAtomic::Object(object) => StaticClassType::Object(object),
             _ => StaticClassType::Name(fq_class_id),
         }
+    } else if let ResolutionOrigin::Object { template: Some(parameter), .. } = &classname.origin {
+        StaticClassType::Generic((**parameter).clone())
     } else if defining_class_metadata.kind.is_enum() {
         StaticClassType::Object(TObject::Enum(TEnum { name: defining_class_metadata.original_name, case: None }))
     } else if !classname.intersections.is_empty() {
@@ -921,11 +993,12 @@ fn find_static_method_in_mixins<'ctx, 'arena, A>(
     context: &mut Context<'ctx, 'arena, A>,
     block_context: &BlockContext<'ctx>,
     host: &TObject,
+    carrier: Option<&ClassLikeMetadata>,
     mixins: &[TypeMetadata],
     method_name: Word,
     selector: &ClassLikeMemberSelector<'arena>,
     access_span: Span,
-    depth: usize,
+    visited: &mut HashSet<Word>,
 ) -> Vec<ResolvedMethod>
 where
     A: Arena,
@@ -943,6 +1016,10 @@ where
                     continue;
                 };
 
+                let specialized =
+                    carrier.and_then(|carrier| specialize_mixin_object(context.codebase, carrier, host, mixin_object));
+                let mixin_object = specialized.as_ref().unwrap_or(mixin_object);
+
                 resolved_methods.extend(find_static_method_in_single_mixin(
                     context,
                     block_context,
@@ -951,7 +1028,7 @@ where
                     method_name,
                     selector,
                     access_span,
-                    depth,
+                    visited,
                 ));
             }
         }
@@ -969,7 +1046,7 @@ fn find_static_method_in_single_mixin<'ctx, 'arena, A>(
     method_name: Word,
     selector: &ClassLikeMemberSelector<'arena>,
     access_span: Span,
-    depth: usize,
+    visited: &mut HashSet<Word>,
 ) -> Vec<ResolvedMethod>
 where
     A: Arena,
@@ -979,22 +1056,23 @@ where
         return vec![];
     };
 
+    if !visited.insert(mixin_metadata.name) {
+        return vec![];
+    }
+
     let method_id = MethodIdentifier::new(mixin_metadata.original_name, method_name);
     let declaring_method_id = context.codebase.get_declaring_method_identifier(&method_id);
     let Some(function_like) = context.codebase.get_method_by_id(&declaring_method_id) else {
-        if depth >= 8 || mixin_metadata.mixins.is_empty() {
-            return vec![];
-        }
-
         return find_static_method_in_mixins(
             context,
             block_context,
             host,
+            None,
             &mixin_metadata.mixins,
             method_name,
             selector,
             access_span,
-            depth + 1,
+            visited,
         );
     };
 

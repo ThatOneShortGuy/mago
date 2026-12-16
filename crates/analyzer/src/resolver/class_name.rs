@@ -6,6 +6,7 @@ use mago_codex::metadata::CodebaseMetadata;
 use mago_codex::metadata::class_like::ClassLikeMetadata;
 use mago_codex::ttype::TType;
 use mago_codex::ttype::atomic::TAtomic;
+use mago_codex::ttype::atomic::generic::TGenericParameter;
 use mago_codex::ttype::atomic::object::TObject;
 use mago_codex::ttype::atomic::object::r#enum::TEnum;
 use mago_codex::ttype::atomic::object::named::TNamedObject;
@@ -45,7 +46,7 @@ pub enum ResolutionOrigin {
     /// Resolved from the `static` keyword. `can_extend` is true if the class is not final.
     Static { can_extend: bool },
     /// Resolved from an object instance (e.g., `$obj` in `$obj::foo()`). `is_this` is true for `$this`.
-    Object { is_this: bool },
+    Object { is_this: bool, template: Option<Box<TGenericParameter>> },
     /// Resolved from a literal string that is known to be a class name (e.g., `MyClass::class`).
     LiteralClassString,
     /// Resolved from a generic `class-string` type where the concrete class is unknown.
@@ -322,7 +323,9 @@ where
                     found_parent = true;
                 }
 
-                if !found_parent {
+                if !found_parent && self_meta.kind.is_trait() {
+                    possible_types.push(ResolvedClassname::new(None, ResolutionOrigin::Mixed, false));
+                } else if !found_parent {
                     context.collector.report_with_code(
                         IssueCode::InvalidParentType,
                         Issue::error(format!(
@@ -367,11 +370,18 @@ where
                 expression.unparenthesized(),
                 Expression::Access(Access::NullSafeProperty(_)) | Expression::Call(Call::NullSafeMethod(_))
             );
+            let null_is_short_circuit =
+                expression_type.is_some_and(|expression_type| expression_type.has_nullsafe_null());
 
             for atomic in expression_type.map(|u| u.types.iter()).unwrap_or_default() {
                 if let Some(resolved_classname) = get_class_name_from_atomic(context.codebase, atomic) {
                     possible_types.push(resolved_classname);
-                } else if atomic.is_null() && is_directly_nullsafe {
+                } else if atomic.is_null()
+                    && expression_type.is_some_and(|expression_type| {
+                        expression_type.ignore_nullable_issues() && !expression_type.is_null()
+                    })
+                {
+                } else if atomic.is_null() && is_directly_nullsafe && !null_is_short_circuit {
                     context.collector.report_with_code(
                         IssueCode::PossiblyNullPropertyAccess,
                         Issue::error("Attempting static access on a possibly `null` value.")
@@ -379,12 +389,12 @@ where
                                 Annotation::primary(expression.span())
                                     .with_message("This expression can be `null` here"),
                             )
-                            .with_note("PHP's nullsafe operator (`?->`) does not short-circuit static access (`::`).")
+                            .with_note("The nullsafe operator (`?->`) only skips the chain when its object is `null`; the member it reads can be `null` itself.")
                             .with_help(
                                 "Add a null check before the static access, or ensure the expression is never null.",
                             ),
                     );
-                } else if atomic.is_null() && expression_is_nullsafe(expression) {
+                } else if atomic.is_null() && (null_is_short_circuit || expression_is_nullsafe(expression)) {
                     // Nullsafe in chain short-circuits, skip error
                 } else if atomic.is_null() {
                     context.collector.report_with_code(
@@ -464,14 +474,22 @@ pub fn get_class_name_from_atomic(codebase: &CodebaseMetadata, atomic: &TAtomic)
         active_class_string: Option<&TClassLikeString>,
     ) -> Option<ResolvedClassname> {
         let mut class_name = match atomic {
-            TAtomic::GenericParameter(parameter) => parameter
-                .constraint
-                .types
-                .iter()
-                .find_map(|constraint_atomic| {
-                    get_class_name_from_atomic_impl(codebase, constraint_atomic, active_class_string)
-                })
-                .unwrap_or_else(ResolvedClassname::invalid),
+            TAtomic::GenericParameter(parameter) => {
+                let mut class_name = parameter
+                    .constraint
+                    .types
+                    .iter()
+                    .find_map(|constraint_atomic| {
+                        get_class_name_from_atomic_impl(codebase, constraint_atomic, active_class_string)
+                    })
+                    .unwrap_or_else(ResolvedClassname::invalid);
+
+                if let ResolutionOrigin::Object { template, .. } = &mut class_name.origin {
+                    *template = Some(Box::new(parameter.clone()));
+                }
+
+                class_name
+            }
             TAtomic::Object(object) => match object {
                 TObject::Any => {
                     let origin = if let Some(class_string) = active_class_string {
@@ -486,7 +504,7 @@ pub fn get_class_name_from_atomic(codebase: &CodebaseMetadata, atomic: &TAtomic)
                     let origin = if let Some(class_string) = active_class_string {
                         ResolutionOrigin::SpecificClassLikeString(class_string.clone())
                     } else {
-                        ResolutionOrigin::Object { is_this: atomic.is_this() }
+                        ResolutionOrigin::Object { is_this: atomic.is_this(), template: None }
                     };
 
                     ResolvedClassname::new(Some(enum_object.name), origin, true)
@@ -495,7 +513,7 @@ pub fn get_class_name_from_atomic(codebase: &CodebaseMetadata, atomic: &TAtomic)
                     let origin = if let Some(class_string) = active_class_string {
                         ResolutionOrigin::SpecificClassLikeString(class_string.clone())
                     } else {
-                        ResolutionOrigin::Object { is_this: atomic.is_this() }
+                        ResolutionOrigin::Object { is_this: atomic.is_this(), template: None }
                     };
 
                     ResolvedClassname::new(
@@ -550,7 +568,18 @@ pub fn get_class_name_from_atomic(codebase: &CodebaseMetadata, atomic: &TAtomic)
                     return None; // This type cannot be interpreted as a class name.
                 }
             }
-            TAtomic::Mixed(_) => ResolvedClassname::new(None, ResolutionOrigin::Mixed, false),
+            TAtomic::Callable(callable) if callable.is_closure() => ResolvedClassname::new(
+                Some(word("Closure")),
+                ResolutionOrigin::Object { is_this: false, template: None },
+                true,
+            ),
+            TAtomic::Mixed(_) => ResolvedClassname::new(
+                None,
+                active_class_string.map_or(ResolutionOrigin::Mixed, |class_string| {
+                    ResolutionOrigin::SpecificClassLikeString(class_string.clone())
+                }),
+                false,
+            ),
             _ => {
                 // This type cannot be interpreted as a class name.
                 return None;
@@ -625,5 +654,36 @@ where
                 Annotation::primary(span).with_message("This expression refers to a non-existent class-like type"),
             )
             .with_help(format!("Ensure the `{classname}` is defined in the codebase.")),
+    );
+}
+
+pub fn report_deprecated_class_reference<A>(
+    context: &mut Context<'_, '_, A>,
+    block_context: &BlockContext<'_>,
+    class_expression: &Expression<'_>,
+) where
+    A: Arena,
+{
+    let Expression::Identifier(name_node) = class_expression.unparenthesized() else {
+        return;
+    };
+
+    let Some(metadata) = context.codebase.get_class_like(context.resolved_names.get(name_node)) else {
+        return;
+    };
+
+    if !metadata.flags.is_deprecated()
+        || block_context.is_enclosing_scope_deprecated()
+        || block_context.scope.get_class_like_name().is_some_and(|self_id| self_id == metadata.original_name)
+    {
+        return;
+    }
+
+    let name = metadata.original_name;
+    context.collector.report_with_code(
+        IssueCode::DeprecatedClass,
+        Issue::warning(format!("Class `{name}` is deprecated and should no longer be used."))
+            .with_annotation(Annotation::primary(name_node.span()).with_message("Reference to deprecated class"))
+            .with_help("Consult the documentation for this class to find its replacement or an alternative approach."),
     );
 }

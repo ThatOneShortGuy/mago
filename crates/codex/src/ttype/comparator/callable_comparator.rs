@@ -1,17 +1,21 @@
 use std::borrow::Cow;
 
 use crate::metadata::CodebaseMetadata;
+use crate::metadata::class_like::TemplateTypes;
 use crate::ttype::atomic::TAtomic;
 use crate::ttype::atomic::callable::TCallable;
 use crate::ttype::atomic::callable::TCallableSignature;
 use crate::ttype::atomic::callable::parameter::TCallableParameter;
+use crate::ttype::atomic::object::TObject;
 use crate::ttype::cast::can_atomic_be_callable;
 use crate::ttype::cast::cast_atomic_to_callable;
+use crate::ttype::cast::split_array_callable;
 use crate::ttype::comparator::ComparisonResult;
 use crate::ttype::comparator::union_comparator;
 use crate::ttype::expander::get_signature_of_function_like_identifier;
 use crate::ttype::template::TemplateResult;
 use crate::ttype::template::inferred_type_replacer;
+use crate::ttype::union::TUnion;
 
 pub(crate) fn is_contained_by(
     codebase: &CodebaseMetadata,
@@ -22,6 +26,10 @@ pub(crate) fn is_contained_by(
     let TAtomic::Callable(TCallable::Signature(container_signature)) = container_type_part else {
         return false;
     };
+
+    if let Some(parts) = split_array_callable(input_type_part) {
+        return parts.iter().all(|part| is_contained_by(codebase, part, container_type_part, atomic_comparison_result));
+    }
 
     let Some(input_callable) = cast_atomic_to_callable(input_type_part, codebase, None) else {
         if can_atomic_be_callable(input_type_part, codebase) {
@@ -83,7 +91,7 @@ pub(crate) fn is_contained_by(
         } else if let Some(last_parameter) = container_params.last().filter(|p| p.is_variadic()) {
             container_parameter = last_parameter;
         } else {
-            if input_parameter.has_default() {
+            if input_parameter.has_default() || input_parameter.is_variadic() {
                 break;
             }
 
@@ -140,6 +148,28 @@ pub(crate) fn is_contained_by(
             .extend(parameter_comparison_result.type_variable_lower_bounds);
     }
 
+    if let Some(variadic_type) = input_params
+        .last()
+        .filter(|parameter| parameter.is_variadic())
+        .and_then(|parameter| parameter.get_type_signature())
+    {
+        for container_parameter_type in
+            container_params.iter().skip(input_params.len()).filter_map(|parameter| parameter.get_type_signature())
+        {
+            if !container_parameter_type.is_mixed()
+                && !container_parameter_type.has_template_types()
+                && !union_comparator::is_contained_by_with_erased_template_arguments(
+                    codebase,
+                    container_parameter_type,
+                    variadic_type,
+                    &mut ComparisonResult::new(),
+                )
+            {
+                return false;
+            }
+        }
+    }
+
     let Some(container_return_type) = container_signature.get_return_type() else {
         return true;
     };
@@ -178,47 +208,30 @@ fn bind_own_templates(
     signature: &TCallableSignature,
     container_parameters: &[TCallableParameter],
 ) -> Option<TCallableSignature> {
-    let templates = &codebase.get_function_like(&signature.get_source()?)?.template_types;
+    let metadata = codebase.get_function_like(&signature.get_source()?)?;
+    let templates = &metadata.template_types;
     if templates.is_empty() {
         return None;
     }
 
     let mut bounds = TemplateResult::default();
     for (parameter, container_parameter) in signature.get_parameters().iter().zip(container_parameters) {
-        let (Some(parameter_type), Some(container_type)) =
+        if let (Some(parameter_type), Some(container_type)) =
             (parameter.get_type_signature(), container_parameter.get_type_signature())
-        else {
-            continue;
-        };
-
-        if container_type.has_template_types() {
-            continue;
+        {
+            bind_own_templates_in(codebase, templates, parameter_type, container_type, &mut bounds);
         }
+    }
 
-        let mut non_null_parts = parameter_type.types.iter().filter(|atomic| !atomic.is_null());
-        let (Some(TAtomic::GenericParameter(generic)), None) = (non_null_parts.next(), non_null_parts.next()) else {
-            continue;
-        };
-
-        let Some(template) = templates.get(&generic.parameter_name) else {
-            continue;
-        };
-
-        if template.defining_entity != generic.defining_entity {
-            continue;
-        }
-
-        let bound = if parameter_type.has_null() { container_type.to_non_nullable() } else { container_type.clone() };
-        if union_comparator::is_contained_by(
-            codebase,
-            &bound,
-            &template.constraint,
-            false,
-            false,
-            false,
-            &mut ComparisonResult::new(),
-        ) {
-            bounds.add_lower_bound(generic.parameter_name, generic.defining_entity, bound);
+    if !container_parameters.last().is_some_and(TCallableParameter::is_variadic) {
+        for (parameter, parameter_metadata) in
+            signature.get_parameters().iter().zip(&metadata.parameters).skip(container_parameters.len())
+        {
+            if let (Some(parameter_type), Some(default_type)) =
+                (parameter.get_type_signature(), parameter_metadata.default_type.as_ref())
+            {
+                bind_own_templates_in(codebase, templates, parameter_type, &default_type.type_union, &mut bounds);
+            }
         }
     }
 
@@ -240,4 +253,118 @@ fn bind_own_templates(
     }
 
     Some(bound_signature)
+}
+
+fn bind_own_templates_in(
+    codebase: &CodebaseMetadata,
+    templates: &TemplateTypes,
+    parameter_type: &TUnion,
+    container_type: &TUnion,
+    bounds: &mut TemplateResult,
+) {
+    if container_type.has_template_types() {
+        return;
+    }
+
+    let mut non_null_parts = parameter_type.types.iter().filter(|atomic| !atomic.is_null());
+    let (Some(parameter_atomic), None) = (non_null_parts.next(), non_null_parts.next()) else {
+        return;
+    };
+
+    match parameter_atomic {
+        TAtomic::GenericParameter(generic) => {
+            let Some(template) = templates.get(&generic.parameter_name) else {
+                return;
+            };
+
+            if template.defining_entity != generic.defining_entity {
+                return;
+            }
+
+            let bound =
+                if parameter_type.has_null() { container_type.to_non_nullable() } else { container_type.clone() };
+            if union_comparator::is_contained_by(
+                codebase,
+                &bound,
+                &template.constraint,
+                false,
+                false,
+                false,
+                &mut ComparisonResult::new(),
+            ) {
+                bounds.add_lower_bound(generic.parameter_name, generic.defining_entity, bound);
+            }
+        }
+        TAtomic::Array(array) => {
+            for container_atomic in container_type.types.iter() {
+                let TAtomic::Array(container_array) = container_atomic else {
+                    continue;
+                };
+
+                for (parameter_part, container_part) in [
+                    (array.get_key_type(), container_array.get_key_type()),
+                    (array.get_value_type(), container_array.get_value_type()),
+                ] {
+                    if let (Some(parameter_part), Some(container_part)) = (parameter_part, container_part) {
+                        bind_own_templates_in(codebase, templates, &parameter_part, &container_part, bounds);
+                    }
+                }
+            }
+        }
+        TAtomic::Iterable(iterable) => {
+            for container_atomic in container_type.types.iter() {
+                match container_atomic {
+                    TAtomic::Array(container_array) => {
+                        if let Some(container_key) = container_array.get_key_type() {
+                            bind_own_templates_in(codebase, templates, iterable.get_key_type(), &container_key, bounds);
+                        }
+
+                        if let Some(container_value) = container_array.get_value_type() {
+                            bind_own_templates_in(
+                                codebase,
+                                templates,
+                                iterable.get_value_type(),
+                                &container_value,
+                                bounds,
+                            );
+                        }
+                    }
+                    TAtomic::Iterable(container_iterable) => {
+                        bind_own_templates_in(
+                            codebase,
+                            templates,
+                            iterable.get_key_type(),
+                            container_iterable.get_key_type(),
+                            bounds,
+                        );
+                        bind_own_templates_in(
+                            codebase,
+                            templates,
+                            iterable.get_value_type(),
+                            container_iterable.get_value_type(),
+                            bounds,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        TAtomic::Object(TObject::Named(named)) => {
+            let Some(parameters) = named.get_type_parameters() else {
+                return;
+            };
+
+            for container_atomic in container_type.types.iter() {
+                if let TAtomic::Object(TObject::Named(container_named)) = container_atomic
+                    && container_named.name.as_bytes().eq_ignore_ascii_case(named.name.as_bytes())
+                    && let Some(container_parameters) = container_named.get_type_parameters()
+                {
+                    for (parameter_part, container_part) in parameters.iter().zip(container_parameters) {
+                        bind_own_templates_in(codebase, templates, parameter_part, container_part, bounds);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }

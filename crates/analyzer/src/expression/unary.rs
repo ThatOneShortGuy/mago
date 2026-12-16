@@ -6,7 +6,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use mago_word::empty_word;
-use mago_word::f64_word;
 use mago_word::i64_word;
 use mago_word::word;
 
@@ -69,13 +68,16 @@ use crate::context::block::BlockContext;
 use crate::error::AnalysisError;
 use crate::expression::assignment::PropertyWriteKind;
 use crate::expression::assignment::assign_to_expression;
+use crate::expression::assignment::report_string_offset_write;
 use crate::expression::binary::arithmetic::report_fractional_float_operand;
+use crate::expression::binary::concat::php_float_string;
 use crate::expression::call::method_call::analyze_implicit_method_call;
 use crate::expression::operator_overloading::report_overloaded_operator_on_operand;
 use crate::resolver::method::retain_narrowest_returns;
 use crate::utils::expression::get_block_expression_id;
 use crate::utils::php_emulation::str_increment_bytes;
 use crate::utils::php_emulation::str_is_numeric_bytes;
+use crate::utils::php_emulation::string_to_float;
 use crate::utils::php_emulation::string_to_int;
 
 impl<'ast, 'arena> Analyzable<'ast, 'arena> for UnaryPrefix<'arena> {
@@ -196,8 +198,8 @@ impl<'ast, 'arena> Analyzable<'ast, 'arena> for UnaryPrefix<'arena> {
             }
             UnaryPrefixOperator::Not(_) => {
                 let resulting_type = match operand_type {
-                    Some(t) if t.is_always_truthy() => get_false(),
-                    Some(t) if t.is_always_falsy() => get_true(),
+                    Some(t) if t.is_always_truthy() => get_false().with_from_docblock(t.from_docblock()),
+                    Some(t) if t.is_always_falsy() => get_true().with_from_docblock(t.from_docblock()),
                     _ => get_bool(),
                 };
 
@@ -228,13 +230,27 @@ impl<'ast, 'arena> Analyzable<'ast, 'arena> for UnaryPrefix<'arena> {
                                 }
                             },
                             TScalar::Integer(integer) => {
-                                resulting_types.push(TAtomic::Scalar(TScalar::Integer(integer.negated())));
-                            }
-                            TScalar::Float(float) => match float {
-                                TFloat::Literal(value) => {
-                                    resulting_types.push(TAtomic::Scalar(TScalar::literal_float(-value.0)));
+                                let only_php_int_min = integer.get_maximum_value() == Some(i64::MIN);
+                                if !only_php_int_min {
+                                    resulting_types
+                                        .push(TAtomic::Scalar(TScalar::Integer(integer.negated().normalized())));
                                 }
-                                _ => {
+
+                                if only_php_int_min
+                                    || integer.get_minimum_value() == Some(i64::MIN)
+                                    || (context.settings.strict_arithmetic && integer.get_minimum_value().is_none())
+                                {
+                                    resulting_types.push(TAtomic::Scalar(TScalar::literal_float(-(i64::MIN as f64))));
+                                }
+                            }
+                            TScalar::Float(float) => match float.get_literal_value() {
+                                Some(value) => {
+                                    resulting_types.push(TAtomic::Scalar(TScalar::literal_float(-value)));
+                                }
+                                None if float.is_finite() => {
+                                    resulting_types.push(TAtomic::Scalar(TScalar::finite_float()));
+                                }
+                                None => {
                                     resulting_types.push(TAtomic::Scalar(TScalar::float()));
                                 }
                             },
@@ -721,6 +737,8 @@ fn increment_operand<'ctx, 'arena, A>(
 where
     A: Arena,
 {
+    report_string_offset_write(context, artifacts, operand, "increment");
+
     let Some(operand_type) = artifacts.get_expression_type(operand) else {
         return Ok(Rc::new(get_mixed()));
     };
@@ -730,10 +748,18 @@ where
     for operand_atomic_type in &with_generic_bounds(operand_type) {
         match operand_atomic_type {
             TAtomic::Scalar(scalar) => match scalar {
+                TScalar::Integer(TInteger::Literal(i64::MAX)) => {
+                    possibilities.push(TAtomic::Scalar(TScalar::literal_float(i64::MAX as f64 + 1.0)));
+                }
                 TScalar::Integer(int_scalar) => {
                     let resulting_integer = int_scalar.add(TInteger::literal(1));
+                    if context.settings.strict_arithmetic && int_scalar.get_maximum_value().is_none() {
+                        possibilities.push(TAtomic::Scalar(TScalar::literal_float(i64::MAX as f64 + 1.0)));
+                    }
 
-                    if block_context.flags.inside_loop() {
+                    if block_context.flags.inside_loop()
+                        && !assigned_earlier_in_this_pass(operand, block_context, operation_span)
+                    {
                         possibilities.push(TAtomic::Scalar(TScalar::Integer(match resulting_integer {
                             TInteger::Literal(value) => TInteger::From(value),
                             integer => integer,
@@ -858,6 +884,9 @@ where
             TAtomic::Never => {
                 // never type is unreachable, don't produce mixed, just skip.
             }
+            TAtomic::Mixed(mixed) if mixed.is_isset_from_loop() => {
+                possibilities.push(TAtomic::Mixed(*mixed));
+            }
             TAtomic::Mixed(_) => {
                 context.collector.report_with_code(
                     IssueCode::MixedOperand,
@@ -921,6 +950,13 @@ where
     });
 
     let operand_id = get_block_expression_id(operand, context, block_context);
+    if let Some(operand_id) = operand_id {
+        block_context.assigned_variable_ids.insert(operand_id, operand.start_offset());
+        block_context.possibly_assigned_variable_ids.insert(operand_id);
+    }
+
+    let was_target_analyzed = block_context.flags.target_operands_analyzed();
+    block_context.flags.set_target_operands_analyzed(true);
     let successful = assign_to_expression(
         context,
         block_context,
@@ -931,7 +967,9 @@ where
         Rc::clone(&resulting_type_union),
         false,
         PropertyWriteKind::Mutation,
-    )?;
+    );
+    block_context.flags.set_target_operands_analyzed(was_target_analyzed);
+    let successful = successful?;
 
     if !successful {
         context.collector.report_with_code(
@@ -975,7 +1013,8 @@ fn decrement_operand<'ctx, 'arena, A>(
 where
     A: Arena,
 {
-    // Changed return to Result for consistency
+    report_string_offset_write(context, artifacts, operand, "decrement");
+
     let Some(operand_type) = artifacts.get_expression_type(operand) else {
         return Ok(Rc::new(get_mixed()));
     };
@@ -986,8 +1025,17 @@ where
         match operand_atomic_type {
             TAtomic::Scalar(scalar) => {
                 match scalar {
+                    TScalar::Integer(TInteger::Literal(i64::MIN)) => {
+                        possibilities.push(TAtomic::Scalar(TScalar::literal_float(i64::MIN as f64 - 1.0)));
+                    }
                     TScalar::Integer(int_scalar) => {
-                        if block_context.flags.inside_loop() {
+                        if context.settings.strict_arithmetic && int_scalar.get_minimum_value().is_none() {
+                            possibilities.push(TAtomic::Scalar(TScalar::literal_float(i64::MIN as f64 - 1.0)));
+                        }
+
+                        if block_context.flags.inside_loop()
+                            && !assigned_earlier_in_this_pass(operand, block_context, operation_span)
+                        {
                             // Do not set literal value in loop context.
                             // TODO(azjez): we should set the type to a range here.
                             possibilities.push(TAtomic::Scalar(TScalar::int()));
@@ -1109,6 +1157,9 @@ where
             TAtomic::Never => {
                 // never type is unreachable, don't produce mixed, just skip.
             }
+            TAtomic::Mixed(mixed) if mixed.is_isset_from_loop() => {
+                possibilities.push(TAtomic::Mixed(*mixed));
+            }
             TAtomic::Mixed(_) => {
                 context.collector.report_with_code(
                     IssueCode::MixedOperand,
@@ -1169,6 +1220,13 @@ where
     });
 
     let operand_id = get_block_expression_id(operand, context, block_context);
+    if let Some(operand_id) = operand_id {
+        block_context.assigned_variable_ids.insert(operand_id, operand.start_offset());
+        block_context.possibly_assigned_variable_ids.insert(operand_id);
+    }
+
+    let was_target_analyzed = block_context.flags.target_operands_analyzed();
+    block_context.flags.set_target_operands_analyzed(true);
     let successful = assign_to_expression(
         context,
         block_context,
@@ -1179,7 +1237,9 @@ where
         Rc::clone(&resulting_type_union),
         false,
         PropertyWriteKind::Mutation,
-    )?;
+    );
+    block_context.flags.set_target_operands_analyzed(was_target_analyzed);
+    let successful = successful?;
 
     if !successful {
         context.collector.report_with_code(
@@ -1445,6 +1505,12 @@ where
                     TScalar::Integer(i) => {
                         if let Some(val) = i.get_literal_value() {
                             resulting_float_atomics.push(TAtomic::Scalar(TScalar::literal_float(val as f64)));
+                        } else if operand_type
+                            .types
+                            .iter()
+                            .all(|atomic| matches!(atomic, TAtomic::Scalar(TScalar::Integer(_)) | TAtomic::Null))
+                        {
+                            resulting_float_atomics.push(TAtomic::Scalar(TScalar::finite_float()));
                         } else {
                             return get_float();
                         }
@@ -1452,25 +1518,10 @@ where
                     TScalar::Float(f) => resulting_float_atomics.push(TAtomic::Scalar(TScalar::Float(*f))),
                     TScalar::String(s) => {
                         if let Some(TStringLiteral::Value(val)) = &s.literal {
-                            let val_bytes = val.as_bytes();
-                            let mut num_str = String::new();
-                            for &b in val_bytes {
-                                let ch = b as char;
-                                if ch.is_ascii_digit() || ch == '.' || (num_str.is_empty() && (ch == '+' || ch == '-'))
-                                {
-                                    num_str.push(ch);
-                                } else {
-                                    break;
-                                }
-                            }
+                            let value = string_to_float(val.as_bytes());
+                            resulting_float_atomics.push(TAtomic::Scalar(TScalar::literal_float(value.unwrap_or(0.0))));
 
-                            if let Ok(f_val) = num_str.parse::<f64>() {
-                                resulting_float_atomics.push(TAtomic::Scalar(TScalar::literal_float(f_val)));
-                            } else {
-                                resulting_float_atomics.push(TAtomic::Scalar(TScalar::literal_float(0.0)));
-                            }
-
-                            if !val.is_empty() && num_str.is_empty() && val_bytes != b"0" {
+                            if !val.is_empty() && value.is_none() {
                                 context.collector.report_with_code(
                                     IssueCode::InvalidTypeCast,
                                     Issue::warning(format!("String `{val}` implicitly cast to float `0.0`."))
@@ -1479,16 +1530,6 @@ where
                                 );
                             }
                         } else {
-                            if !s.is_numeric {
-                                context.collector.report_with_code(
-                                    IssueCode::InvalidTypeCast,
-                                    Issue::warning(format!("Non numeric string of type `{}` implicitly cast to `float`.", s.get_id()))
-                                        .with_annotation(Annotation::primary(cast_expression.operand.span()).with_message("String cast to float"))
-                                        .with_note("PHP will attempt to parse a leading numeric value; otherwise, it results in `0.0`. This can be error-prone.")
-                                        .with_help("Ensure the string is numeric or use explicit parsing if a specific float value is expected."),
-                                );
-                            }
-
                             return get_float();
                         }
                     }
@@ -1740,6 +1781,15 @@ where
                 TAtomic::Scalar(TScalar::literal_int(1))
             }
             TAtomic::Never => return get_never(),
+            TAtomic::GenericParameter(parameter)
+                if parameter
+                    .constraint
+                    .types
+                    .iter()
+                    .all(|atomic| matches!(atomic, TAtomic::Scalar(TScalar::Integer(_)))) =>
+            {
+                t.clone()
+            }
             TAtomic::Scalar(scalar) => match scalar {
                 TScalar::Numeric | TScalar::ArrayKey => {
                     return get_int();
@@ -1753,23 +1803,10 @@ where
                         TAtomic::Scalar(TScalar::literal_int(1))
                     }
                 },
-                TScalar::Integer(int_scalar) => match int_scalar.get_literal_value() {
-                    Some(i) => TAtomic::Scalar(TScalar::literal_int(i)),
-                    None => {
-                        return get_int();
-                    }
-                },
-                TScalar::Float(float_scalar) => match float_scalar {
-                    TFloat::Literal(f) => {
-                        if f.is_nan() {
-                            return get_int();
-                        }
-
-                        TAtomic::Scalar(TScalar::literal_int(f.0 as i64))
-                    }
-                    _ => {
-                        return get_int();
-                    }
+                TScalar::Integer(int_scalar) => TAtomic::Scalar(TScalar::Integer(*int_scalar)),
+                TScalar::Float(float_scalar) => match float_scalar.to_int() {
+                    TInteger::Unspecified => return get_int(),
+                    integer => TAtomic::Scalar(TScalar::Integer(integer)),
                 },
                 TScalar::String(string_scalar) => match &string_scalar.literal {
                     Some(TStringLiteral::Value(string_literal)) => {
@@ -1898,9 +1935,11 @@ where
                 }
                 TScalar::Float(float) => {
                     if let Some(value) = float.get_literal_value() {
-                        possibilities.push(TAtomic::Scalar(TScalar::literal_string(f64_word(value))));
-                    } else {
+                        possibilities.push(TAtomic::Scalar(TScalar::literal_string(php_float_string(value))));
+                    } else if float.is_finite() {
                         possibilities.push(TAtomic::Scalar(TScalar::numeric_string()));
+                    } else {
+                        possibilities.push(TAtomic::Scalar(TScalar::non_empty_string()));
                     }
                 }
                 TScalar::Numeric => possibilities.push(TAtomic::Scalar(TScalar::numeric_string())),
@@ -2251,6 +2290,23 @@ where
             .collect::<Vec<_>>();
 
     TUnion::from_vec(combine(results, context.codebase, CombinerOptions::default()))
+}
+
+/// Whether this pass of the loop assigned the variable on every path before the operation, so its value does not
+/// come from an earlier pass.
+fn assigned_earlier_in_this_pass(
+    operand: &Expression<'_>,
+    block_context: &BlockContext<'_>,
+    operation_span: Span,
+) -> bool {
+    let Expression::Variable(Variable::Direct(variable)) = operand else {
+        return false;
+    };
+
+    block_context
+        .assigned_variable_ids
+        .get(&word(variable.name))
+        .is_some_and(|offset| *offset >= block_context.loop_bounds.0 && *offset < operation_span.start.offset)
 }
 
 #[cfg(test)]

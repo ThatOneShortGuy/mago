@@ -566,7 +566,7 @@ where
             return;
         }
 
-        if function_name != b"define" {
+        if !bare_name.eq_ignore_ascii_case(b"define") {
             return;
         }
 
@@ -931,6 +931,17 @@ where
     }
 
     scanner.codebase.class_likes.insert(class_like_id, class_like_metadata);
+}
+
+/// Whether a `@template` bound is the template's own name (`@template Model of Model`), which
+/// names the class the template shadows; any other use of the name in its bound is the template.
+pub(crate) fn bound_names_itself(template: &mago_phpdoc_syntax::cst::TemplateTagValue<'_>) -> bool {
+    template.bound.as_ref().is_some_and(|bound| {
+        let bound = bound.r#type.to_string();
+        let name = String::from_utf8_lossy(template.name.value);
+
+        bound.trim_start_matches('\\').eq_ignore_ascii_case(&name)
+    })
 }
 
 #[cfg(test)]

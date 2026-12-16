@@ -1,4 +1,6 @@
+use foldhash::HashMap;
 use foldhash::HashSet;
+use indexmap::IndexMap;
 use mago_allocator::Arena;
 use mago_bytes::BytesDisplay;
 
@@ -22,6 +24,8 @@ use mago_codex::ttype::get_mixed;
 use mago_codex::ttype::get_specialized_template_type;
 use mago_codex::ttype::template::GenericTemplate;
 use mago_codex::ttype::template::TemplateResult;
+use mago_codex::ttype::template::inferred_type_replacer;
+use mago_codex::ttype::template::variance::Variance;
 use mago_codex::ttype::union::TUnion;
 use mago_reporting::Annotation;
 use mago_reporting::Issue;
@@ -43,6 +47,7 @@ use crate::resolver::property::report_redundant_nullsafe;
 use crate::resolver::selector::resolve_member_selector;
 use crate::utils::names::display_class_like_name;
 use crate::utils::names::display_method_name;
+use crate::utils::symbol_existence::is_static_method_proven;
 use crate::visibility::check_method_visibility_by_id;
 use crate::visibility::is_method_visible_by_id;
 use crate::visibility::private_member_scope;
@@ -179,9 +184,12 @@ where
     let mut asserted_descendant_method_references = Vec::new();
 
     let was_inside_general_use = block_context.flags.inside_general_use();
+    let was_inside_isset = block_context.flags.inside_isset();
     block_context.flags.set_inside_general_use(true);
+    block_context.flags.set_inside_isset(was_inside_isset && is_null_safe);
     object.analyze(context, block_context, artifacts)?;
     block_context.flags.set_inside_general_use(was_inside_general_use);
+    block_context.flags.set_inside_isset(was_inside_isset);
 
     let resolved_selectors = resolve_member_selector(context, block_context, artifacts, selector, false)?;
     let mut method_names = Vec::new();
@@ -199,7 +207,11 @@ where
     }
 
     if let Some(object_type) = artifacts.get_expression_type(object) {
-        let is_nullable = object_type.can_be_null() || object_type.possibly_undefined();
+        let is_nullable =
+            object_type.can_be_null() || object_type.possibly_undefined() || object_type.possibly_undefined_from_try();
+        if is_null_safe && (object_type.possibly_undefined() || object_type.possibly_undefined_from_try()) {
+            result.encountered_null = true;
+        }
         let is_all_null = object_type.is_null() || object_type.is_void();
 
         if is_null_safe && !is_nullable && !is_all_null && !object_type.has_nullsafe_null() {
@@ -311,14 +323,10 @@ where
 
                 if resolved_methods.is_empty() {
                     if let Some(classname) = obj_type.get_name() {
-                        let method_name_bytes: &[u8] = method_name.as_ref();
-                        let has_method_assertion = type_has_method_assertion(obj_type, method_name_bytes);
+                        let has_method_assertion = has_proven_method(block_context, obj_type, method_name);
 
                         if !has_method_assertion {
-                            let has_incomplete_hierarchy = context
-                                .codebase
-                                .get_class_like_by_name(classname)
-                                .is_some_and(ClassLikeMetadata::has_incomplete_hierarchy);
+                            let has_incomplete_hierarchy = has_incomplete_hierarchy(context.codebase, obj_type);
 
                             if resolved_magic_call_method.is_empty() {
                                 let identifier = FunctionLikeIdentifier::Method(classname, method_name);
@@ -420,7 +428,7 @@ where
 }
 
 /// Records references to child methods that can satisfy a `method_exists()` assertion.
-fn collect_asserted_descendant_method_references<'ctx, A>(
+pub(crate) fn collect_asserted_descendant_method_references<'ctx, A>(
     context: &Context<'ctx, '_, A>,
     block_context: &BlockContext<'ctx>,
     object_type: &TObject,
@@ -429,7 +437,7 @@ fn collect_asserted_descendant_method_references<'ctx, A>(
 ) where
     A: Arena,
 {
-    if !type_has_method_assertion(object_type, method_name.as_bytes()) {
+    if !has_proven_method(block_context, object_type, method_name) {
         return;
     }
 
@@ -1267,11 +1275,17 @@ pub(super) fn report_dynamic_static_method_call<A>(
     );
 }
 
+fn has_proven_method(block_context: &BlockContext<'_>, object_type: &TObject, method_name: Word) -> bool {
+    type_has_method_assertion(object_type, method_name.as_bytes())
+        || (matches!(object_type, TObject::Named(named) if named.is_static)
+            && is_static_method_proven(block_context, method_name))
+}
+
 /// Checks if a type has a known method assertion for the given method name.
 ///
 /// This checks for `HasMethod` types or intersection types containing them.
 /// Comparison is case-insensitive since PHP method names are case-insensitive.
-fn type_has_method_assertion(object_type: &TObject, method_name: &[u8]) -> bool {
+pub(crate) fn type_has_method_assertion(object_type: &TObject, method_name: &[u8]) -> bool {
     match object_type {
         TObject::HasMethod(has_method) => {
             if has_method.has_method(method_name) {
@@ -1296,6 +1310,23 @@ fn type_has_method_assertion(object_type: &TObject, method_name: &[u8]) -> bool 
         }),
         _ => false,
     }
+}
+
+pub(crate) fn has_incomplete_hierarchy(codebase: &CodebaseMetadata, object_type: &TObject) -> bool {
+    object_type.get_name().is_some_and(|name| {
+        codebase.get_class_like_by_name(name).is_none_or(ClassLikeMetadata::has_incomplete_hierarchy)
+    }) || object_type.get_intersection_types().is_some_and(|types| {
+        types.iter().any(|atomic| match atomic {
+            TAtomic::Object(object) => has_incomplete_hierarchy(codebase, object),
+            TAtomic::GenericParameter(parameter) => {
+                parameter.constraint.types.iter().any(
+                    |atomic| matches!(atomic, TAtomic::Object(object) if has_incomplete_hierarchy(codebase, object)),
+                )
+            }
+            TAtomic::Reference(_) => true,
+            _ => false,
+        })
+    })
 }
 
 pub(crate) fn collect_mixin_types(
@@ -1406,7 +1437,7 @@ fn collect_mixin_types_into(
 
 /// Substitutes the carrier class's template parameters inside a mixin tag's type
 /// arguments (`@mixin Builder<TItem>`) with the receiver's actual type arguments.
-fn specialize_mixin_object(
+pub(crate) fn specialize_mixin_object(
     codebase: &CodebaseMetadata,
     carrier_metadata: &ClassLikeMetadata,
     carrier_object: &TObject,
@@ -1427,11 +1458,56 @@ fn specialize_mixin_object(
     };
 
     let carrier_parameters = carrier.type_parameters.as_ref()?;
+    // A template nested in an argument (`@mixin Box<Pair<T, int>>`) is replaced as well.
+    let nested_replacements = TemplateResult::new(
+        IndexMap::default(),
+        carrier_metadata
+            .template_types
+            .keys()
+            .zip(carrier_parameters.iter())
+            .map(|(name, parameter)| {
+                (*name, HashMap::from_iter([(GenericParent::ClassLike(carrier_metadata.name), parameter.clone())]))
+            })
+            .collect(),
+    );
+
+    // A projected carrier argument (`Many<*>`, `Many<covariant Post>`) projects the mixin argument
+    // that is its template: `*` reads as the template's bound, and neither takes writes.
+    let projection = |parameter: &TUnion| -> Option<(TUnion, Variance)> {
+        let TAtomic::GenericParameter(generic) = parameter.get_single() else {
+            return None;
+        };
+
+        if generic.defining_entity != GenericParent::ClassLike(carrier_metadata.name) {
+            return None;
+        }
+
+        let offset = carrier_metadata.template_types.get_index_of(&generic.parameter_name)?;
+        match carrier.get_variance(offset)? {
+            Variance::Bivariant => Some(((*generic.constraint).clone(), Variance::Covariant)),
+            Variance::Covariant => Some((carrier_parameters.get(offset)?.clone(), Variance::Covariant)),
+            Variance::Contravariant => Some((carrier_parameters.get(offset)?.clone(), Variance::Contravariant)),
+            Variance::Invariant => None,
+        }
+    };
+
+    let mut variances = Vec::with_capacity(parameters.len());
     let mut named = named.clone();
     named.type_parameters = Some(
         parameters
             .iter()
             .map(|parameter| {
+                if !parameter.is_generic_parameter() {
+                    variances.push(Variance::Invariant);
+                    return inferred_type_replacer::replace(parameter, &nested_replacements, codebase);
+                }
+
+                if let Some((projected, variance)) = projection(parameter) {
+                    variances.push(variance);
+                    return projected;
+                }
+
+                variances.push(Variance::Invariant);
                 super::class_template_type_collector::resolve_template_parameter(
                     codebase,
                     parameter,
@@ -1442,6 +1518,10 @@ fn specialize_mixin_object(
             })
             .collect(),
     );
+
+    if variances.iter().any(|variance| !variance.is_invariant()) {
+        named.variances = Some(Box::new(variances));
+    }
 
     Some(TObject::Named(named))
 }

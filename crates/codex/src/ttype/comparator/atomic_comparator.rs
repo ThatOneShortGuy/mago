@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::str::from_utf8;
 use std::sync::Arc;
 
@@ -21,6 +22,7 @@ use crate::ttype::atomic::object::with_properties::TObjectWithProperties;
 use crate::ttype::atomic::reference::TReference;
 use crate::ttype::atomic::scalar::TScalar;
 use crate::ttype::atomic::scalar::class_like_string::TClassLikeString;
+use crate::ttype::atomic::scalar::float::TFloat;
 use crate::ttype::atomic::scalar::int::TInteger;
 use crate::ttype::atomic::scalar::string::TString;
 use crate::ttype::atomic::scalar::string::TStringCasing;
@@ -35,9 +37,40 @@ use crate::ttype::comparator::object_comparator;
 use crate::ttype::comparator::resource_comparator;
 use crate::ttype::comparator::scalar_comparator;
 use crate::ttype::comparator::union_comparator;
+use crate::ttype::get_specialized_template_type;
+use crate::ttype::template::variance::Variance;
 use crate::ttype::union::TUnion;
 
 use super::iterable_comparator;
+
+thread_local! {
+    static COMPARED_ALIASES: RefCell<Vec<(*const TAtomic, *const TAtomic)>> = const { RefCell::new(Vec::new()) };
+}
+
+struct AliasComparisonGuard;
+
+impl AliasComparisonGuard {
+    fn try_new(input_type_part: &TAtomic, container_type_part: &TAtomic) -> Option<Self> {
+        COMPARED_ALIASES.with(|compared| {
+            let mut compared = compared.borrow_mut();
+            if compared.iter().any(|&(input, container)| {
+                std::ptr::eq(input, input_type_part) && std::ptr::eq(container, container_type_part)
+            }) {
+                return None;
+            }
+
+            compared.push((std::ptr::from_ref(input_type_part), std::ptr::from_ref(container_type_part)));
+
+            Some(Self)
+        })
+    }
+}
+
+impl Drop for AliasComparisonGuard {
+    fn drop(&mut self) {
+        COMPARED_ALIASES.with(|compared| compared.borrow_mut().pop());
+    }
+}
 
 pub fn is_contained_by(
     codebase: &CodebaseMetadata,
@@ -60,6 +93,10 @@ pub fn is_contained_by(
             return false;
         };
 
+        let Some(_guard) = AliasComparisonGuard::try_new(input_type_part, container_type_part) else {
+            return false;
+        };
+
         for container_atomic in container_union.types.iter() {
             if container_atomic == container_type_part {
                 continue;
@@ -77,6 +114,10 @@ pub fn is_contained_by(
     if let TAtomic::Alias(alias) = input_type_part {
         let Some(input_union) = alias.resolve(codebase) else {
             return false;
+        };
+
+        let Some(_guard) = AliasComparisonGuard::try_new(input_type_part, container_type_part) else {
+            return true;
         };
 
         for input_atomic in input_union.types.iter() {
@@ -111,9 +152,18 @@ pub fn is_contained_by(
 
         // intersection <= intersection (e.g., A&B <= C&D)
         if input_type_part.has_intersection_types() {
-            // We have proven the input is a subtype of all the container's parts.
-            // This is sufficient.
-            return true;
+            let mut container_head = container_type_part.clone();
+            if let Some(types) = container_head.get_intersection_types_mut() {
+                types.clear();
+            }
+
+            return is_contained_by(
+                codebase,
+                input_type_part,
+                &container_head,
+                inside_assertion,
+                atomic_comparison_result,
+            );
         }
     }
 
@@ -147,8 +197,16 @@ pub fn is_contained_by(
         }
     }
 
+    if let TAtomic::Mixed(mixed) = container_type_part
+        && !matches!(input_type_part, TAtomic::Mixed(_) | TAtomic::Never | TAtomic::GenericParameter(_))
+        && ((mixed.is_truthy() && !input_type_part.is_truthy()) || (mixed.is_falsy() && !input_type_part.is_falsy()))
+    {
+        return false;
+    }
+
     if container_type_part.is_vanilla_mixed() || container_type_part.is_templated_as_vanilla_mixed() {
-        return true;
+        return !(matches!(container_type_part, TAtomic::Mixed(mixed) if mixed.is_non_null())
+            && matches!(input_type_part, TAtomic::Null));
     }
 
     if container_type_part.is_mixed() || container_type_part.is_templated_as_mixed() {
@@ -385,7 +443,7 @@ pub fn is_contained_by(
                     // property governs; otherwise a magic `@property*` tag applies, when the
                     // class has a `__get` to serve it.
                     let declared_property = match real_property {
-                        Some(real) if real.read_visibility.is_public() => Some(real),
+                        Some(real) if real.read_visibility.is_public() && !real.flags.is_static() => Some(real),
                         _ if class_like_metadata.flags.allows_dynamic_properties()
                             || class_like_metadata.declaring_method_ids.contains_key(&word("__get")) =>
                         {
@@ -456,6 +514,14 @@ pub fn is_contained_by(
     if let TAtomic::GenericParameter(container_generic) = container_type_part
         && let TAtomic::GenericParameter(input_generic) = input_type_part
     {
+        if input_generic.parameter_name == container_generic.parameter_name
+            && input_generic.defining_entity == container_generic.defining_entity
+            && input_generic.intersection_types.is_none()
+            && container_generic.intersection_types.is_none()
+        {
+            return true;
+        }
+
         return union_comparator::is_contained_by(
             codebase,
             &input_generic.constraint,
@@ -551,6 +617,76 @@ fn is_forwarded_template_parameter(
             .is_some_and(|parameters| parameters.contains_key(&container_generic.parameter_name))
 }
 
+/// Whether a `descendant` object can also be an `ancestor` object, judged by their type parameters:
+/// an invariant one without templates must be the same type, a bivariant one always fits, and
+/// any other must overlap.
+fn type_parameters_can_overlap(
+    codebase: &CodebaseMetadata,
+    descendant: &TAtomic,
+    descendant_metadata: &ClassLikeMetadata,
+    ancestor: &TAtomic,
+    ancestor_metadata: &ClassLikeMetadata,
+    inside_assertion: bool,
+) -> bool {
+    let TAtomic::Object(TObject::Named(ancestor_object)) = ancestor else {
+        return true;
+    };
+
+    let Some(ancestor_parameters) = ancestor_object.get_type_parameters() else {
+        return true;
+    };
+
+    let descendant_parameters = match descendant {
+        TAtomic::Object(TObject::Named(descendant_object)) => descendant_object.get_type_parameters(),
+        _ => None,
+    };
+
+    ancestor_parameters.iter().enumerate().all(|(offset, ancestor_parameter)| {
+        let Some((template_name, _)) = ancestor_metadata.template_types.get_index(offset) else {
+            return true;
+        };
+
+        let variance = ancestor_metadata.template_variance.get(offset).copied().unwrap_or(Variance::Invariant);
+        if variance.is_bivariant() {
+            return true;
+        }
+
+        let Some(specialized) = get_specialized_template_type(
+            codebase,
+            *template_name,
+            ancestor_metadata.name,
+            descendant_metadata,
+            descendant_parameters,
+        ) else {
+            return true;
+        };
+
+        if variance.is_invariant() && !specialized.has_template_types() && !ancestor_parameter.has_template_types() {
+            let contained = |input: &TUnion, container: &TUnion| {
+                union_comparator::is_contained_by(
+                    codebase,
+                    input,
+                    container,
+                    false,
+                    false,
+                    inside_assertion,
+                    &mut ComparisonResult::new(),
+                )
+            };
+
+            return contained(&specialized, ancestor_parameter) && contained(ancestor_parameter, &specialized);
+        }
+
+        union_comparator::can_expression_types_be_identical(
+            codebase,
+            &specialized,
+            ancestor_parameter,
+            inside_assertion,
+            false,
+        )
+    })
+}
+
 pub(crate) fn can_be_identical(
     codebase: &CodebaseMetadata,
     first_part: &TAtomic,
@@ -558,6 +694,20 @@ pub(crate) fn can_be_identical(
     inside_assertion: bool,
     allow_type_coercion: bool,
 ) -> bool {
+    if matches!(
+        (first_part, second_part),
+        (TAtomic::Void, TAtomic::Null | TAtomic::Void) | (TAtomic::Null, TAtomic::Void)
+    ) {
+        return true;
+    }
+
+    if !allow_type_coercion
+        && (matches!(first_part, TAtomic::Scalar(TScalar::Float(TFloat::Nan)))
+            || matches!(second_part, TAtomic::Scalar(TScalar::Float(TFloat::Nan))))
+    {
+        return false;
+    }
+
     if let (TAtomic::Iterable(_), object @ TAtomic::Object(TObject::Named(named)))
     | (object @ TAtomic::Object(TObject::Named(named)), TAtomic::Iterable(_)) = (first_part, second_part)
         && !named.has_intersection_types()
@@ -610,11 +760,41 @@ pub(crate) fn can_be_identical(
         };
     }
 
+    if let Some((TAtomic::Callable(callable), other)) = match (first_part, second_part) {
+        (TAtomic::Callable(_), TAtomic::Callable(_)) => None,
+        (TAtomic::Callable(_), other) => Some((first_part, other)),
+        (other, TAtomic::Callable(_)) => Some((second_part, other)),
+        _ => None,
+    } && callable.is_closure()
+        && !can_atomic_be_closure(other, codebase)
+    {
+        return false;
+    }
+
     if matches!(first_part, TAtomic::Callable(_)) != matches!(second_part, TAtomic::Callable(_))
         && can_atomic_be_callable(first_part, codebase)
         && can_atomic_be_callable(second_part, codebase)
     {
         return true;
+    }
+
+    if let (
+        TAtomic::Object(TObject::Named(named)),
+        TAtomic::Object(structural @ (TObject::HasMethod(_) | TObject::HasProperty(_))),
+    )
+    | (
+        TAtomic::Object(structural @ (TObject::HasMethod(_) | TObject::HasProperty(_))),
+        TAtomic::Object(TObject::Named(named)),
+    ) = (first_part, second_part)
+    {
+        let name = named.name.as_bytes();
+
+        return !codebase.get_class_like(name).is_some_and(|metadata| metadata.flags.is_final())
+            || match structural {
+                TObject::HasMethod(has_method) => codebase.method_exists(name, has_method.method.as_bytes()),
+                TObject::HasProperty(has_property) => codebase.property_exists(name, has_property.property.as_bytes()),
+                _ => true,
+            };
     }
 
     if let (TAtomic::Object(TObject::Enum(first_enum)), TAtomic::Object(TObject::Enum(second_enum))) =
@@ -774,8 +954,7 @@ pub(crate) fn can_be_identical(
 
     if let (TAtomic::Scalar(TScalar::Integer(first_integer)), TAtomic::Scalar(TScalar::Integer(second_integer))) =
         (first_part, second_part)
-        && !first_integer.is_of_literal_origin()
-        && !second_integer.is_of_literal_origin()
+        && (inside_assertion || !first_integer.is_of_literal_origin() && !second_integer.is_of_literal_origin())
         && first_integer.overlaps(*second_integer)
     {
         return true;
@@ -795,7 +974,9 @@ pub(crate) fn can_be_identical(
         || is_contained_by(codebase, second_part, first_part, inside_assertion, &mut second_comparison_result)
         || (first_comparison_result.type_coerced.unwrap_or(false)
             && second_comparison_result.type_coerced.unwrap_or(false))
-        || (allow_type_coercion && scalars_can_be_identical_with_coercion(first_part, second_part))
+        || (allow_type_coercion
+            && (scalars_can_be_identical_with_coercion(first_part, second_part)
+                || stringable_can_equal_string(codebase, first_part, second_part)))
     {
         return true;
     }
@@ -844,14 +1025,30 @@ pub(crate) fn can_be_identical(
         }
 
         return match (codebase.get_class_like_by_name(first_name), codebase.get_class_like_by_name(second_name)) {
+            (Some(c1), Some(c2))
+                if (codebase.is_instance_of(c1.name.as_bytes(), c2.name.as_bytes())
+                    && type_parameters_can_overlap(codebase, first_part, c1, second_part, c2, inside_assertion))
+                    || (c1.name != c2.name
+                        && codebase.is_instance_of(c2.name.as_bytes(), c1.name.as_bytes())
+                        && type_parameters_can_overlap(
+                            codebase,
+                            second_part,
+                            c2,
+                            first_part,
+                            c1,
+                            inside_assertion,
+                        )) =>
+            {
+                true
+            }
             (Some(c1), Some(c2)) => {
                 let final_class_outside = |class: &ClassLikeMetadata, interface: &ClassLikeMetadata| {
                     (class.flags.is_final() || class.kind.is_enum())
                         && !codebase.is_instance_of(class.name.as_bytes(), interface.name.as_bytes())
                 };
 
-                (c1.kind.is_interface() && !final_class_outside(c2, c1))
-                    || (c2.kind.is_interface() && !final_class_outside(c1, c2))
+                ((c1.kind.is_interface() || c1.kind.is_trait()) && !final_class_outside(c2, c1))
+                    || ((c2.kind.is_interface() || c2.kind.is_trait()) && !final_class_outside(c1, c2))
             }
             _ => true,
         };
@@ -931,6 +1128,16 @@ fn strings_can_be_identical(lhs: &TString, rhs: &TString) -> bool {
     }
 
     true
+}
+
+fn stringable_can_equal_string(codebase: &CodebaseMetadata, first: &TAtomic, second: &TAtomic) -> bool {
+    match (first, second) {
+        (TAtomic::Object(TObject::Named(named)), TAtomic::Scalar(TScalar::String(_)))
+        | (TAtomic::Scalar(TScalar::String(_)), TAtomic::Object(TObject::Named(named))) => {
+            codebase.is_instance_of(named.name.as_bytes(), b"Stringable")
+        }
+        _ => false,
+    }
 }
 
 #[must_use]
@@ -1101,7 +1308,8 @@ fn is_surely_non_empty(array: &TArray) -> bool {
     match array {
         TArray::List(list) => list.non_empty,
         TArray::Keyed(keyed) => {
-            keyed.known_items.as_ref().is_some_and(|items| items.values().any(|(optional, _)| !optional))
+            keyed.non_empty
+                || keyed.known_items.as_ref().is_some_and(|items| items.values().any(|(optional, _)| !optional))
         }
     }
 }
@@ -1212,18 +1420,33 @@ fn keyed_arrays_can_be_identical(
     parameters_can_be_identical(codebase, first_array, second_array, inside_assertion)
 }
 
+fn can_atomic_be_closure(atomic: &TAtomic, codebase: &CodebaseMetadata) -> bool {
+    match atomic {
+        TAtomic::Object(TObject::Named(named)) => codebase.is_instance_of(b"Closure", named.name.as_bytes()),
+        TAtomic::Object(TObject::Enum(_)) | TAtomic::Scalar(_) | TAtomic::Array(_) | TAtomic::Null => false,
+        TAtomic::GenericParameter(parameter) => {
+            parameter.constraint.types.iter().any(|constraint| can_atomic_be_closure(constraint, codebase))
+        }
+        _ => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use mago_word::ascii_lowercase_word;
     use mago_word::word;
 
     use crate::ttype::atomic::TAtomic;
+    use crate::ttype::atomic::alias::TAlias;
     use crate::ttype::atomic::scalar::TScalar;
     use crate::ttype::atomic::scalar::class_like_string::TClassLikeString;
     use crate::ttype::atomic::scalar::class_like_string::TClassLikeStringKind;
     use crate::ttype::atomic::scalar::string::TString;
+    use crate::ttype::comparator::ComparisonResult;
     use crate::ttype::comparator::tests::create_test_codebase;
 
     use super::can_be_identical;
+    use super::is_contained_by;
 
     fn class_string_literal(name: &str) -> TAtomic {
         TAtomic::Scalar(TScalar::ClassLikeString(TClassLikeString::literal(word(name))))
@@ -1289,5 +1512,27 @@ mod tests {
 
         assert!(can_be_identical(&codebase, &class_string, &string, false, false));
         assert!(can_be_identical(&codebase, &string, &class_string, false, false));
+    }
+
+    #[test]
+    fn aliases_of_aliases_are_compared_member_by_member() {
+        let codebase = create_test_codebase(
+            "<?php
+            /**
+             * @psalm-type A = B|C
+             * @psalm-type B = int
+             * @psalm-type C = string
+             */
+            final class Foo {}
+            ",
+        );
+        let alias = TAtomic::Alias(TAlias::new(ascii_lowercase_word(b"foo"), word("A")));
+        let int = TAtomic::Scalar(TScalar::int());
+        let string = general_string();
+
+        for _ in 0..2 {
+            assert!(is_contained_by(&codebase, &string, &alias, false, &mut ComparisonResult::new()));
+            assert!(!is_contained_by(&codebase, &alias, &int, false, &mut ComparisonResult::new()));
+        }
     }
 }

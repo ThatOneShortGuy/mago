@@ -293,6 +293,7 @@ impl PHPVersion {
             | Feature::StrSplitReturnsEmptyArray
             | Feature::DisjunctiveNormalForm
             | Feature::ReadonlyClasses
+            | Feature::AllowDynamicPropertiesAttribute
             | Feature::NeverReturnTypeInArrowFunction
             | Feature::PregCaptureOnlyNamedGroups
             | Feature::TrueTypeHint
@@ -310,7 +311,8 @@ impl PHPVersion {
             | Feature::HighlightStringDoesNotReturnFalse
             | Feature::PropertyHooks
             | Feature::NewWithoutParentheses
-            | Feature::DeprecatedAttribute => self.0 >= 0x08_04_00,
+            | Feature::DeprecatedAttribute
+            | Feature::AllowDynamicPropertiesRejectsEnums => self.0 >= 0x08_04_00,
             Feature::ClosureInConstantExpressions
             | Feature::ConstantAttributes
             | Feature::NoDiscardAttribute
@@ -319,20 +321,25 @@ impl PHPVersion {
             | Feature::AsymmetricVisibilityForStaticProperties
             | Feature::ClosureCreationInConstantExpressions
             | Feature::CastInConstantExpressions
+            | Feature::EmptyStatementsBeforeStrictTypes
             | Feature::PipeOperator => self.0 >= 0x08_05_00,
             Feature::CallableInstanceMethods
             | Feature::LegacyConstructor
             | Feature::UnsetCast
+            | Feature::CurlyBraceOffsetAccess
             | Feature::CaseInsensitiveConstantNames
             | Feature::ArrayFunctionsReturnNullWithNonArray
             | Feature::SubstrReturnFalseInsteadOfEmptyString
             | Feature::CurlUrlOptionCheckingFileSchemeWithOpenBasedir
             | Feature::EmptyStringValidAliasForNoneInMbSubstituteCharacter
-            | Feature::NumericStringValidArgInMbSubstituteCharacter => self.0 < 0x08_00_00,
+            | Feature::NumericStringValidArgInMbSubstituteCharacter
+            | Feature::UnparenthesizedNestedTernary => self.0 < 0x08_00_00,
             Feature::InterfaceConstantImplicitlyFinal => self.0 < 0x08_01_00,
             Feature::PassNoneEncodings => self.0 < 0x07_03_00,
             Feature::ImplicitlyNullableParameterTypes => self.0 < 0x09_00_00,
-            Feature::PartialFunctionApplication => self.0 >= 0x08_06_00,
+            Feature::PartialFunctionApplication
+            | Feature::ReadonlyPropertyDefaultValues
+            | Feature::EnumDebugInfoMagicMethod => self.0 >= 0x08_06_00,
             _ => true,
         }
     }

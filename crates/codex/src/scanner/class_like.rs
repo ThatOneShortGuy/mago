@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use mago_names::kind::NameKind;
 use mago_names::scope::NamespaceScope;
+use mago_phpdoc_syntax::cst::ConstantExpression;
 use mago_phpdoc_syntax::cst::TagValue;
 use mago_phpdoc_syntax::cst::Visibility as DocblockVisibility;
 use mago_reporting::Annotation;
@@ -52,6 +53,7 @@ use crate::scanner::Context;
 use crate::scanner::TemplateConstraintList;
 use crate::scanner::attribute::get_attribute_flags;
 use crate::scanner::attribute::scan_attribute_lists;
+use crate::scanner::bound_names_itself;
 use crate::scanner::class_like_constant::scan_class_like_constants;
 use crate::scanner::docblock::apply_class_like_metadata_flag;
 use crate::scanner::docblock::parse_docblock;
@@ -473,6 +475,39 @@ where
             type_context = type_context.with_type_alias(word(type_alias.alias.value));
         }
 
+        for resolve_bounds in [false, true] {
+            for tag in document.tags() {
+                let TagValue::Template(template) = &tag.value else {
+                    continue;
+                };
+
+                let template_name = word(template.name.value);
+                let placeholder = if bound_names_itself(template) {
+                    type_context.get_template_definitions_mut().remove(&template_name)
+                } else {
+                    type_context.get_template_definitions_mut().get(&template_name).cloned()
+                };
+                let bound = match &template.bound {
+                    Some(bound) if resolve_bounds => {
+                        builder::get_union_from_type(bound.r#type, scope, &type_context, Some(original_name)).ok()
+                    }
+                    _ => None,
+                };
+
+                type_context = match bound {
+                    Some(bound) => type_context.with_template_definition(
+                        template_name,
+                        vec![GenericTemplate::new(GenericParent::ClassLike(name), bound)],
+                    ),
+                    None => type_context.with_template_definition(
+                        template_name,
+                        placeholder
+                            .unwrap_or_else(|| vec![GenericTemplate::new(GenericParent::ClassLike(name), get_mixed())]),
+                    ),
+                };
+            }
+        }
+
         let mut template_variance = Vec::new();
         for tag in document.tags() {
             let TagValue::Template(template) = &tag.value else {
@@ -480,6 +515,9 @@ where
             };
 
             let template_name = word(template.name.value);
+            if bound_names_itself(template) {
+                type_context.get_template_definitions_mut().remove(&template_name);
+            }
             let template_as_type = if let Some(bound) = &template.bound {
                 match builder::get_union_from_type(bound.r#type, scope, &type_context, Some(original_name)) {
                     Ok(tunion) => tunion,
@@ -910,15 +948,17 @@ where
             }
         }
 
-        let mut inheritors = None;
+        let mut inheritors_type = None;
         for tag in document.tags() {
-            if let TagValue::Inheritors(inheritors_tag) = &tag.value {
-                inheritors = Some(*inheritors_tag);
+            match &tag.value {
+                TagValue::Inheritors(inheritors_tag) => inheritors_type = Some(inheritors_tag.r#type),
+                TagValue::Sealed(sealed_tag) => inheritors_type = Some(sealed_tag.r#type),
+                _ => {}
             }
         }
 
-        if let Some(inheritors) = inheritors {
-            match builder::get_union_from_type(inheritors.r#type, scope, &type_context, Some(original_name)) {
+        if let Some(inheritors_type) = inheritors_type {
+            match builder::get_union_from_type(inheritors_type, scope, &type_context, Some(original_name)) {
                 Ok(inheritors_union) => {
                     for inheritor in inheritors_union.types.as_ref() {
                         match inheritor {
@@ -933,7 +973,7 @@ where
                                     Issue::error("The `@inheritors` tag only accepts class, interface, or enum names.")
                                         .with_code(ScanningIssueKind::InvalidInheritorsTag)
                                         .with_annotation(
-                                            Annotation::primary(inheritors.r#type.span())
+                                            Annotation::primary(inheritors_type.span())
                                                 .with_message("This type is not a simple class-like name."),
                                         ),
                                 );
@@ -964,6 +1004,23 @@ where
                     class_like_metadata.issues.push(typing_error_issue(
                         "Could not resolve the type in the `@mixin` tag.",
                         ScanningIssueKind::InvalidMixinTag,
+                        &typing_error,
+                    ));
+                }
+            }
+        }
+
+        for tag in document.tags() {
+            let TagValue::Yield(yield_tag) = &tag.value else {
+                continue;
+            };
+
+            match get_type_metadata_from_type(yield_tag.r#type, Some(original_name), &type_context, scope) {
+                Ok(yield_type) => class_like_metadata.yield_type = Some(yield_type),
+                Err(typing_error) => {
+                    class_like_metadata.issues.push(typing_error_issue(
+                        "Could not resolve the type in the `@psalm-yield` tag.",
+                        ScanningIssueKind::InvalidYieldTag,
                         &typing_error,
                     ));
                 }
@@ -1017,6 +1074,29 @@ where
             function_like_metadata.flags.set(MetadataFlags::STATIC, method_tag.is_static());
             function_like_metadata.flags.set(MetadataFlags::MAGIC_METHOD, true);
 
+            let method_type_context = method_tag.templates.map(|templates| {
+                let mut method_type_context = type_context.clone();
+                for entry in templates.entries.iter() {
+                    let template_name = word(entry.template.name.value);
+                    let bound = entry
+                        .template
+                        .bound
+                        .as_ref()
+                        .and_then(|bound| {
+                            builder::get_union_from_type(bound.r#type, scope, &method_type_context, Some(original_name))
+                                .ok()
+                        })
+                        .unwrap_or_else(get_mixed);
+                    let definition = GenericTemplate::new(GenericParent::FunctionLike(method_id), bound);
+
+                    function_like_metadata.add_template_type(template_name, definition.clone());
+                    method_type_context = method_type_context.with_template_definition(template_name, vec![definition]);
+                }
+
+                method_type_context
+            });
+            let method_type_context = method_type_context.as_ref().unwrap_or(&type_context);
+
             for argument in method_tag.parameters.entries.iter() {
                 let mut function_parameter_metadata = FunctionLikeParameterMetadata::new(
                     VariableIdentifier(word(argument.parameter.value)),
@@ -1026,9 +1106,18 @@ where
                 );
 
                 if let Some(parameter_type) = argument.r#type {
-                    function_parameter_metadata.set_type_declaration_metadata(
-                        get_type_metadata_from_type(parameter_type, Some(original_name), &type_context, scope).ok(),
-                    );
+                    let mut type_metadata =
+                        get_type_metadata_from_type(parameter_type, Some(original_name), method_type_context, scope)
+                            .ok();
+
+                    // As for a real parameter, a `null` default makes the type nullable.
+                    if let Some(type_metadata) = type_metadata.as_mut()
+                        && argument.default.is_some_and(|default| matches!(default.value, ConstantExpression::Null(_)))
+                    {
+                        type_metadata.type_union = type_metadata.type_union.clone().as_nullable();
+                    }
+
+                    function_parameter_metadata.set_type_declaration_metadata(type_metadata);
                 }
 
                 if argument.is_variadic() {
@@ -1047,7 +1136,7 @@ where
             }
 
             function_like_metadata.return_type_metadata = method_tag.return_type.and_then(|return_type| {
-                get_type_metadata_from_type(return_type, Some(original_name), &type_context, scope).ok()
+                get_type_metadata_from_type(return_type, Some(original_name), method_type_context, scope).ok()
             });
 
             codebase.function_likes.insert(method_id, Box::new(function_like_metadata));
@@ -1153,6 +1242,7 @@ where
             &type_context,
             context,
             scope,
+            Some(&codebase.constants),
         ) {
             if class_like_metadata.constants.contains_key(&constant_metadata.name) {
                 continue;
@@ -1167,7 +1257,8 @@ where
             continue;
         };
 
-        let case_metadata = scan_enum_case(name, enum_case, context, scope, &class_like_metadata.constants);
+        let case_metadata =
+            scan_enum_case(name, enum_case, context, scope, Some(&codebase.constants), &class_like_metadata.constants);
         if class_like_metadata.constants.contains_key(&case_metadata.name) {
             continue;
         }
@@ -1602,6 +1693,7 @@ fn create_enum_method(
             is_constructor: false,
             visibility: Visibility::Public,
             where_constraints: WordMap::default(),
+            this_out_type: None,
         }),
         type_resolution_context: None,
         thrown_types,

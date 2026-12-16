@@ -1,8 +1,10 @@
 use mago_allocator::Arena;
 use mago_word::Word;
 use mago_word::WordMap;
+use mago_word::word;
 use std::rc::Rc;
 
+use crate::expression::access::property_access::is_isset_from_loop_mixed;
 use mago_codex::identifier::function_like::FunctionLikeIdentifier;
 use mago_codex::identifier::method::MethodIdentifier;
 use mago_codex::metadata::class_like::ClassLikeMetadata;
@@ -12,12 +14,14 @@ use mago_codex::ttype::atomic::TAtomic;
 use mago_codex::ttype::atomic::object::TObject;
 use mago_codex::ttype::expander::StaticClassType;
 use mago_codex::ttype::get_mixed;
+use mago_codex::ttype::get_mixed_maybe_from_loop;
 use mago_codex::ttype::get_never;
 use mago_codex::ttype::get_null;
 use mago_codex::ttype::template::TemplateResult;
 use mago_codex::ttype::union::TUnion;
 use mago_span::HasSpan;
 use mago_span::Span;
+use mago_syntax::cst::Access;
 use mago_syntax::cst::ArgumentList;
 use mago_syntax::cst::Call;
 use mago_syntax::cst::ClassLikeMemberSelector;
@@ -58,6 +62,8 @@ use crate::utils::availability;
 use crate::utils::expression::get_block_expression_id;
 use crate::utils::expression::has_assignment;
 use crate::utils::expression::merge_conditional_locals;
+use crate::utils::misc::unwrap_expression;
+use crate::utils::symbol_existence::method_exists_key;
 use crate::visibility::check_method_visibility_by_id;
 
 impl<'ast, 'arena> Analyzable<'ast, 'arena> for MethodCall<'arena> {
@@ -157,9 +163,15 @@ impl<'ast, 'arena> Analyzable<'ast, 'arena> for NullSafeMethodCall<'arena> {
             self.span(),
         )?;
 
-        if let Some(pre_call_locals) = pre_call_locals
+        if let Some(mut pre_call_locals) = pre_call_locals
             && artifacts.get_expression_type(self.object).is_some_and(TUnion::can_be_null)
         {
+            if let Expression::Variable(Variable::Direct(receiver)) = unwrap_expression(self.object)
+                && let Some(receiver_type) = pre_call_locals.get_mut(&word(receiver.name))
+            {
+                *receiver_type = Rc::new(get_null());
+            }
+
             merge_conditional_locals(context, block_context, &pre_call_locals);
         }
 
@@ -319,16 +331,20 @@ where
         return Ok(());
     }
 
-    // The arguments of a nullsafe call only run when the receiver is not null.
-    let narrowed_receiver = if is_null_safe
-        && let Some(object_id) = get_block_expression_id(object, context, block_context)
-        && let Some(object_type) = block_context.locals.get(&object_id).cloned()
-        && object_type.can_be_null()
+    // The arguments of a nullsafe call, or of a later call in its chain, only run when the receiver is not null.
+    let narrowed_receiver = if let Some(receiver) = if is_null_safe { Some(object) } else { nullsafe_receiver(object) }
+        && let Some(object_id) = get_block_expression_id(receiver, context, block_context)
     {
-        let narrowed = Rc::new(object_type.to_non_nullable());
-        block_context.locals.insert(object_id, Rc::clone(&narrowed));
+        let existing_type = block_context.locals.get(&object_id).cloned();
+        match existing_type.clone().or_else(|| artifacts.get_rc_expression_type(receiver).cloned()) {
+            Some(object_type) if object_type.can_be_null() => {
+                let narrowed = Rc::new(object_type.to_non_nullable());
+                block_context.locals.insert(object_id, Rc::clone(&narrowed));
 
-        Some((object_id, object_type, narrowed))
+                Some((object_id, existing_type, narrowed))
+            }
+            _ => None,
+        }
     } else {
         None
     };
@@ -348,16 +364,22 @@ where
             .get_method_by_id(&resolved_method.method_identifier)
             .expect("method metadata should exist for resolved method");
 
-        availability::check_method_availability(
-            context,
-            method_metadata,
-            &format_args!(
-                "{}::{}",
-                resolved_method.method_identifier.get_class_name(),
-                resolved_method.method_identifier.get_method_name(),
-            ),
-            span,
-        );
+        if method_metadata.is_available_in_version(context.settings.version)
+            || !block_context
+                .known_functions
+                .contains(&method_exists_key(resolved_method.method_identifier.get_method_name()))
+        {
+            availability::check_method_availability(
+                context,
+                method_metadata,
+                &format_args!(
+                    "{}::{}",
+                    resolved_method.method_identifier.get_class_name(),
+                    resolved_method.method_identifier.get_method_name(),
+                ),
+                span,
+            );
+        }
 
         let method_target_context = MethodTargetContext {
             invocation_kind: MethodInvocationKind::Instance,
@@ -415,6 +437,7 @@ where
             .push(vec![mago_codex::assertion::Assertion::IsNotType(mago_codex::ttype::atomic::TAtomic::Null)]);
     }
 
+    let encountered_mixed = method_resolution.encountered_mixed;
     if has_resolved_methods || method_resolution.undocumented_methods.is_empty() {
         analyze_invocation_targets(
             context,
@@ -425,9 +448,10 @@ where
             InvocationArgumentsSource::ArgumentList(argument_list),
             span,
             this_variable,
-            method_resolution.encountered_mixed,
+            encountered_mixed,
             is_null_safe && method_resolution.encountered_null,
-            artifacts.get_expression_type(object).is_some_and(|t| t.has_nullsafe_null()),
+            artifacts.get_expression_type(object).is_some_and(|t| t.has_nullsafe_null())
+                || nullsafe_chain_may_short_circuit(object, artifacts),
         )?;
     }
 
@@ -445,10 +469,22 @@ where
         )?;
     }
 
-    if let Some((object_id, object_type, narrowed)) = narrowed_receiver
-        && block_context.locals.get(&object_id).is_some_and(|current| Rc::ptr_eq(current, &narrowed))
+    if encountered_mixed && is_isset_from_loop_mixed(artifacts.get_expression_type(object)) {
+        artifacts.set_expression_type(&span, get_mixed_maybe_from_loop(true));
+    }
+
+    if let Some((object_id, existing_type, narrowed)) = narrowed_receiver
+        && let Some(current) = block_context.locals.get(&object_id)
     {
-        block_context.locals.insert(object_id, object_type);
+        if Rc::ptr_eq(current, &narrowed) {
+            match existing_type {
+                Some(existing_type) => block_context.locals.insert(object_id, existing_type),
+                None => block_context.locals.remove(&object_id),
+            };
+        } else if !current.can_be_null() {
+            let current = add_optional_union_type(current.as_ref().clone(), Some(&get_null()), context.codebase);
+            block_context.locals.insert(object_id, Rc::new(current));
+        }
     }
 
     Ok(())
@@ -456,7 +492,7 @@ where
 
 /// Gives external callable-signature providers an opportunity to establish
 /// otherwise unresolved methods before Mago reports them as non-existent.
-pub(super) fn prepare_unresolved_method_targets<'ctx, 'arena, A>(
+pub(crate) fn prepare_unresolved_method_targets<'ctx, 'arena, A>(
     context: &mut Context<'ctx, 'arena, A>,
     artifacts: &AnalysisArtifacts,
     unresolved_methods: Vec<UnresolvedMethod>,
@@ -716,6 +752,37 @@ where
     }
 
     false
+}
+
+/// The receiver of the nearest `?->` in a call or property chain; PHP skips the rest of the chain when it is null.
+fn nullsafe_receiver<'ast, 'arena>(mut expression: &'ast Expression<'arena>) -> Option<&'ast Expression<'arena>> {
+    loop {
+        expression = match expression {
+            Expression::Call(Call::NullSafeMethod(call)) => return Some(call.object),
+            Expression::Access(Access::NullSafeProperty(access)) => return Some(access.object),
+            Expression::Call(Call::Method(call)) => call.object,
+            Expression::Access(Access::Property(access)) => access.object,
+            _ => return None,
+        };
+    }
+}
+
+fn nullsafe_chain_may_short_circuit(expression: &Expression<'_>, artifacts: &AnalysisArtifacts) -> bool {
+    let receiver_may_be_null = |receiver: &Expression<'_>| {
+        artifacts.get_expression_type(receiver).is_some_and(|receiver_type| receiver_type.can_be_null())
+    };
+
+    match expression.unparenthesized() {
+        Expression::Access(Access::NullSafeProperty(access)) => {
+            receiver_may_be_null(access.object) || nullsafe_chain_may_short_circuit(access.object, artifacts)
+        }
+        Expression::Call(Call::NullSafeMethod(call)) => {
+            receiver_may_be_null(call.object) || nullsafe_chain_may_short_circuit(call.object, artifacts)
+        }
+        Expression::Access(Access::Property(access)) => nullsafe_chain_may_short_circuit(access.object, artifacts),
+        Expression::Call(Call::Method(call)) => nullsafe_chain_may_short_circuit(call.object, artifacts),
+        _ => false,
+    }
 }
 
 #[cfg(test)]

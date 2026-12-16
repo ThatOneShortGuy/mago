@@ -62,6 +62,7 @@ use mago_reporting::CompiledIgnoreSet;
 
 use crate::commands::args::baseline_reporting::BaselineReportingArgs;
 use crate::commands::args::substitution::SubstitutionArgs;
+use crate::commands::args::substitution::rename_substituted_files;
 use crate::commands::outcome::CommandOutcome;
 use crate::commands::stdin_input;
 use crate::config::Configuration;
@@ -302,6 +303,7 @@ impl AnalyzeCommand {
         let external_analyzer = start_external_analyzer(
             &configuration.extension_hosts,
             configuration.php_version,
+            configuration.analyzer.strict_arithmetic,
             configuration.threads,
             &configuration.analyzer.plugins,
             configuration.analyzer.disable_default_plugins,
@@ -332,6 +334,7 @@ impl AnalyzeCommand {
         drop(loading);
         let Prelude { database: prelude_database, metadata, symbol_references } = prelude;
         let mut database = database?;
+        rename_substituted_files(&mut database, &configuration.source.workspace, &substitutions);
         database.merge_base(prelude_database);
         let load_inputs_duration = load_inputs_start.map(|s| s.elapsed());
 
@@ -422,6 +425,7 @@ impl AnalyzeCommand {
             if let Some(external_analyzer) = initialize_external_analyzer(
                 &configuration.extension_hosts,
                 configuration.php_version,
+                configuration.analyzer.strict_arithmetic,
                 configuration.threads,
                 &configuration.analyzer.plugins,
                 configuration.analyzer.disable_default_plugins,
